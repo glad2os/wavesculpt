@@ -53,6 +53,17 @@ const CURVE_TABS: [(usize, &str); 9] = [
     (WIDTH_CURVE, "WIDTH"),
 ];
 
+/// Подпись вкладки кривой. В режиме Full band кроссовера нет, и кривая 0
+/// задаёт громкость всего сигнала, поэтому «LOW» там называется «VOL»
+/// (та же длина — раскладка вкладок не сдвигается).
+fn curve_label(params: &WsParams, curve: usize, label: &'static str) -> &'static str {
+    if curve == 0 && params.mode.value() == BandMode::Single {
+        "VOL"
+    } else {
+        label
+    }
+}
+
 pub struct EditorState {
     pub params: Arc<WsParams>,
     pub scope_rx: Arc<Mutex<Option<Consumer<ScopePacket>>>>,
@@ -665,9 +676,10 @@ impl Panel<'_, '_> {
     fn scope(&mut self, state: &mut EditorState) {
         self.lcd.frame(151, 47, 420, 176, FULL);
         let mut x = 152;
-        for (curve, label) in CURVE_TABS {
+        for (curve, key) in CURVE_TABS {
+            let label = curve_label(&state.params, curve, key);
             let w = label.len() as i32 * 6 + 10;
-            let r = self.click(label, x, 48, w, 16);
+            let r = self.click(key, x, 48, w, 16);
             if r.clicked() {
                 state.selected_band = curve;
                 state.drag = None;
@@ -780,7 +792,7 @@ impl Panel<'_, '_> {
         let module_name = CURVE_TABS
             .iter()
             .find(|(c, _)| *c == state.selected_band)
-            .map_or("MODULE", |(_, l)| *l);
+            .map_or("MODULE", |(c, l)| curve_label(&state.params, *c, l));
         let module_name = if module_name == "FILT" {
             "FILTER"
         } else {
@@ -1536,6 +1548,18 @@ mod tests {
             sets.first().map(|(n, v)| (n.as_str(), *v)),
             Some(("Filter Slope", 0.0))
         );
+    }
+
+    #[test]
+    fn full_band_mode_names_the_low_curve_vol() {
+        let params = Arc::new(WsParams::default());
+        assert_eq!(curve_label(&params, 0, "LOW"), "LOW");
+        unsafe {
+            params.mode.as_ptr()._internal_set_normalized_value(0.0);
+        }
+        assert_eq!(params.mode.value(), BandMode::Single);
+        assert_eq!(curve_label(&params, 0, "LOW"), "VOL");
+        assert_eq!(curve_label(&params, 1, "MID"), "MID");
     }
 
     #[test]

@@ -80,7 +80,7 @@ The editor has four rows: the header, the curve editor and scope, the module cha
 | Control | What it does |
 |---|---|
 | **`<` RATE `>`** | Length of one LFO cycle: 1/16, 1/8, 1/4 (default), 1/2, 1 bar, 2 bars or 4 bars. The arrows step through the list; clicking the button does the same. |
-| **3 BANDS / FULL BAND** | **3 BANDS** splits the signal into Low, Mid and High, each with its own volume curve. **FULL BAND** skips the crossover; only the LOW curve shapes the volume of the whole signal. |
+| **3 BANDS / FULL BAND** | **3 BANDS** splits the signal into Low, Mid and High, each with its own volume curve. **FULL BAND** skips the crossover: the LOW tab becomes **VOL**, and its curve shapes the volume of the whole signal. |
 | **Status** (right) | Display only. **> PLAY**: the host is playing and the LFO is locked to its grid. **FREE RUN**: the transport is stopped and the LFO keeps running at the host tempo. **`* TRIG *`** flashes on each trigger. |
 | **LFO SHAPER / … BPM** | The host tempo the LFO follows. |
 
@@ -96,7 +96,7 @@ The editor has four rows: the header, the curve editor and scope, the module cha
 
 | Control | What it does |
 |---|---|
-| **Curve tabs** | **LOW, MID, HIGH, TIME, FILT, DRIVE, CRUSH, PAN, WIDTH.** Click a tab to edit that curve and open its page `01`. The filled tab is selected. A bright label means the curve is active; a dim one means its module is off, its band is bypassed, or the band is unused in Full band mode. |
+| **Curve tabs** | **LOW, MID, HIGH, TIME, FILT, DRIVE, CRUSH, PAN, WIDTH.** In Full band mode LOW is shown as **VOL**. Click a tab to edit that curve and open its page `01`. The filled tab is selected. A bright label means the curve is active; a dim one means its module is off, its band is bypassed, or the band is unused in Full band mode. |
 | **Graph** | X is the position in the cycle, Y is the curve value from 0 to 1. The selected curve is a solid line; the others are dotted. Behind it, the scope shows the input as dots and the output as a filled outline, so you can see what the curves do to the sound. The vertical dashed line with a marker is the playhead. |
 | **Editing the curve** | Drag a node or a handle to move it. Double-click empty space to add a node, up to 64 per curve. Right-click a node to delete it, or a handle to straighten its segment. The first and last nodes move together vertically so the cycle loops without a jump. |
 | **PHASE / X Y** (top right) | The playhead position in the cycle. While you point at or drag a node, it shows the node's X and Y. |
@@ -323,7 +323,7 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/wavesculpt.vst3 ~/L
 | Элемент | Что делает |
 |---|---|
 | **`<` RATE `>`** | Длина цикла LFO: 1/16, 1/8, 1/4 (по умолчанию), 1/2, 1 такт, 2 такта или 4 такта. Стрелки листают список, щелчок по кнопке тоже. |
-| **3 BANDS / FULL BAND** | **3 BANDS** делит сигнал на полосы Low, Mid и High, у каждой своя кривая громкости. **FULL BAND** обходит кроссовер: громкость всего сигнала задаёт только кривая LOW. |
+| **3 BANDS / FULL BAND** | **3 BANDS** делит сигнал на полосы Low, Mid и High, у каждой своя кривая громкости. **FULL BAND** обходит кроссовер: вкладка LOW называется **VOL**, и её кривая задаёт громкость всего сигнала. |
 | **Статус** (справа) | Только индикатор. **> PLAY** — DAW играет, LFO привязан к её сетке. **FREE RUN** — транспорт остановлен, LFO идёт сам в темпе DAW. **`* TRIG *`** мигает при каждом срабатывании триггера. |
 | **LFO SHAPER / … BPM** | Темп DAW, по которому идёт LFO. |
 
@@ -339,7 +339,7 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/wavesculpt.vst3 ~/L
 
 | Элемент | Что делает |
 |---|---|
-| **Вкладки кривых** | **LOW, MID, HIGH, TIME, FILT, DRIVE, CRUSH, PAN, WIDTH.** Щелчок открывает кривую для редактирования и её страницу `01`. Залитая вкладка — выбранная. Яркая надпись — кривая работает; тусклая — модуль выключен, полоса в обходе (bypass) или не используется в режиме Full band. |
+| **Вкладки кривых** | **LOW, MID, HIGH, TIME, FILT, DRIVE, CRUSH, PAN, WIDTH.** В режиме Full band вкладка LOW называется **VOL**. Щелчок открывает кривую для редактирования и её страницу `01`. Залитая вкладка — выбранная. Яркая надпись — кривая работает; тусклая — модуль выключен, полоса в обходе (bypass) или не используется в режиме Full band. |
 | **График** | По X — позиция в цикле, по Y — значение кривой от 0 до 1. Выбранная кривая нарисована сплошной линией, остальные — точками. Под ней осциллограф: вход точками, выход залитым контуром. Так видно, что кривые делают со звуком. Вертикальный пунктир с треугольником — плейхед. |
 | **Редактирование кривой** | Тяните узел или ручку, чтобы сдвинуть. Двойной щелчок по пустому месту добавляет узел, до 64 на кривую. Правый щелчок по узлу удаляет его, по ручке — выпрямляет сегмент. Первый и последний узлы двигаются по вертикали вместе, чтобы цикл замыкался без скачка. |
 | **PHASE / X Y** (справа вверху) | Позиция плейхеда в цикле. Когда курсор на узле или вы его тянете — координаты X и Y узла. |
