@@ -19,7 +19,9 @@ cargo test -p wavesculpt --lib            # тесты кроссовера (с�
 wavesculpt/
 ├── Cargo.toml              # nice-plug, nice-plug-egui, egui 0.37, rtrb, triple_buffer, wide, serde
 ├── .cargo/config.toml      # alias `cargo xtask`
-├── .github/workflows/ci.yml # тесты, clippy, бандлы, проверка аллокаций (debug), pluginval, clap-validator
+├── .github/workflows/
+│   ├── ci.yml              # тесты, clippy, MSRV, бандлы, проверка аллокаций (debug), pluginval, clap-validator
+│   └── release.yml         # по тегу v*: весь CI на теге, бандлы, SHA256SUMS.txt, публикация релиза
 ├── xtask/                  # nice-plug-xtask: сборка бандлов
 ├── docs/                   # эта заметка, preview.png
 └── src/

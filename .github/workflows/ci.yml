@@ -4,12 +4,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # Релизный workflow сначала прогоняет весь CI на теге.
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to check out; empty means the triggering ref"
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -20,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install X11 and OpenGL headers for baseview / egui
         run: |
@@ -44,6 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Prepare Apple Silicon toolchain
         run: |

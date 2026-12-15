@@ -1,0 +1,79 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  # Пересобрать ассеты уже опубликованного релиза из его тега.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag, e.g. v0.1.0'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI on the tag
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+
+  publish:
+    name: Build and publish the release
+    needs: ci
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$TAG" || { echo "Tag $TAG does not match version $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Prepare Apple Silicon toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - name: Build the release bundles
+        run: cargo xtask bundle wavesculpt --release --locked
+      - name: Package
+        shell: bash
+        run: |
+          codesign --verify --strict --deep target/bundled/wavesculpt.vst3
+          codesign --verify --strict --deep target/bundled/wavesculpt.clap
+          name="WaveSculpt-$VERSION"
+          mkdir -p "dist/$name"
+          ditto target/bundled/wavesculpt.vst3 "dist/$name/wavesculpt.vst3"
+          ditto target/bundled/wavesculpt.clap "dist/$name/wavesculpt.clap"
+          (cd dist && ditto -c -k --keepParent "$name" "$name-macOS-arm64.zip" \
+            && unzip -tq "$name-macOS-arm64.zip" \
+            && shasum -a 256 "$name-macOS-arm64.zip" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Publish
+        # Если релиз уже создан вручную (с описанием), заменяем только ассеты;
+        # иначе создаём релиз с автоматическими заметками.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="dist/WaveSculpt-$VERSION-macOS-arm64.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$zip" dist/SHA256SUMS.txt \
+              --verify-tag --title "WaveSculpt $VERSION" --generate-notes
+          fi

@@ -260,6 +260,8 @@ Debug builds abort if `process()` allocates (`assert_process_allocs`). CI builds
 
 CI also runs [pluginval](https://github.com/Tracktion/pluginval) at strictness 10 on the VST3 and [clap-validator](https://github.com/free-audio/clap-validator) on the CLAP bundle, with no tests excluded.
 
+Releases are built by the Release workflow (`.github/workflows/release.yml`): pushing a `v*` tag that matches the version in `Cargo.toml` runs the full CI on the tag, then builds the bundles, writes `SHA256SUMS.txt` and publishes them. Running the workflow by hand with an existing tag rebuilds that release's files.
+
 ## Source and credits
 
 Built on [nice-plug](https://codeberg.org/RustAudio/nice-plug) (ISC), the maintained fork of nih-plug, and its egui adapter.
