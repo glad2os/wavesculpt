@@ -37,6 +37,11 @@ impl CurveNode {
     }
 }
 
+/// Предел узлов одной кривой. Запекание стоит O(2048 × узлы) на каждую из
+/// девяти кривых, а редактор рисует их каждый кадр, поэтому состояние из
+/// файла обрезается до этого числа, а редактор не даёт добавить больше.
+pub const MAX_NODES: usize = 64;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Curve {
     /// Инвариант: `nodes.len() >= 2`, `nodes[0].x == 0`, `nodes.last().x == 1`,
@@ -114,6 +119,12 @@ impl Curve {
         }
         self.nodes
             .sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        if self.nodes.len() > MAX_NODES {
+            // Последний узел (x = 1) сохраняем, лишние — из середины.
+            let tail = self.nodes.pop();
+            self.nodes.truncate(MAX_NODES - 1);
+            self.nodes.extend(tail);
+        }
         let last = self.nodes.len() - 1;
         self.nodes[0].x = 0.0;
         self.nodes[last].x = 1.0;
@@ -423,5 +434,20 @@ mod tests {
                 assert!((x - x2).abs() < 1e-4, "{x0} {cx} {x1} t={t}");
             }
         }
+    }
+
+    #[test]
+    fn normalize_caps_the_node_count() {
+        let mut c = Curve {
+            nodes: (0..10_000)
+                .map(|i| CurveNode::new(i as f32 / 9_999.0, (i % 7) as f32 / 6.0))
+                .collect(),
+        };
+        c.normalize();
+        assert_eq!(c.nodes.len(), MAX_NODES);
+        assert_eq!(c.nodes.first().map(|n| n.x), Some(0.0));
+        assert_eq!(c.nodes.last().map(|n| n.x), Some(1.0));
+        assert_eq!(c.nodes.last().map(|n| n.y), c.nodes.first().map(|n| n.y));
+        assert!(c.nodes.windows(2).all(|w| w[0].x <= w[1].x));
     }
 }

@@ -46,7 +46,7 @@ WaveSculpt moves a sound in time with the track. You draw one cycle of a curve, 
 - **Triggers.** The LFO can follow the host transport, restart on a MIDI note (sample-accurate) or restart on an audio transient from the main input or the sidechain. It can run in one-shot mode. The envelope follower can modulate depth and rate.
 - **Curve editor.** Uses quadratic Bézier segments:
   - drag a node or handle to move it;
-  - double-click empty space to add a node;
+  - double-click empty space to add a node (up to 64 per curve);
   - right-click a node to delete it, or a handle to straighten its segment.
 
 ## How it works
@@ -97,7 +97,7 @@ The editor has four rows: the header, the curve editor and scope, the module cha
 |---|---|
 | **Curve tabs** | **LOW, MID, HIGH, TIME, FILT, DRIVE, CRUSH, PAN, WIDTH.** Click a tab to edit that curve and open its page `01`. The filled tab is selected. A bright label means the curve is active; a dim one means its module is off, its band is bypassed, or the band is unused in Full band mode. |
 | **Graph** | X is the position in the cycle, Y is the curve value from 0 to 1. The selected curve is a solid line; the others are dotted. Behind it, the scope shows the input as dots and the output as a filled outline, so you can see what the curves do to the sound. The vertical dashed line with a marker is the playhead. |
-| **Editing the curve** | Drag a node or a handle to move it. Double-click empty space to add a node. Right-click a node to delete it, or a handle to straighten its segment. The first and last nodes move together vertically so the cycle loops without a jump. |
+| **Editing the curve** | Drag a node or a handle to move it. Double-click empty space to add a node, up to 64 per curve. Right-click a node to delete it, or a handle to straighten its segment. The first and last nodes move together vertically so the cycle loops without a jump. |
 | **PHASE / X Y** (top right) | The playhead position in the cycle. While you point at or drag a node, it shows the node's X and Y. |
 
 What 0 and 1 mean for each curve:
@@ -337,7 +337,7 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/wavesculpt.vst3 ~/L
 |---|---|
 | **Вкладки кривых** | **LOW, MID, HIGH, TIME, FILT, DRIVE, CRUSH, PAN, WIDTH.** Щелчок открывает кривую для редактирования и её страницу `01`. Залитая вкладка — выбранная. Яркая надпись — кривая работает; тусклая — модуль выключен, полоса в обходе (bypass) или не используется в режиме Full band. |
 | **График** | По X — позиция в цикле, по Y — значение кривой от 0 до 1. Выбранная кривая нарисована сплошной линией, остальные — точками. Под ней осциллограф: вход точками, выход залитым контуром. Так видно, что кривые делают со звуком. Вертикальный пунктир с треугольником — плейхед. |
-| **Редактирование кривой** | Тяните узел или ручку, чтобы сдвинуть. Двойной щелчок по пустому месту добавляет узел. Правый щелчок по узлу удаляет его, по ручке — выпрямляет сегмент. Первый и последний узлы двигаются по вертикали вместе, чтобы цикл замыкался без скачка. |
+| **Редактирование кривой** | Тяните узел или ручку, чтобы сдвинуть. Двойной щелчок по пустому месту добавляет узел, до 64 на кривую. Правый щелчок по узлу удаляет его, по ручке — выпрямляет сегмент. Первый и последний узлы двигаются по вертикали вместе, чтобы цикл замыкался без скачка. |
 | **PHASE / X Y** (справа вверху) | Позиция плейхеда в цикле. Когда курсор на узле или вы его тянете — координаты X и Y узла. |
 
 Что значат 0 и 1 для каждой кривой:

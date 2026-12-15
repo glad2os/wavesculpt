@@ -10,8 +10,8 @@ use egui::{pos2, Pos2, Rect, Response};
 use super::lcd::{Lcd, DIM, FAINT, FULL};
 use super::EditorState;
 use crate::curve::{
-    Curve, CurveNode, CRUSH_CURVE, DRIVE_CURVE, FILTER_CURVE, NUM_BANDS, NUM_CURVES, PAN_CURVE,
-    WIDTH_CURVE,
+    Curve, CurveNode, CRUSH_CURVE, DRIVE_CURVE, FILTER_CURVE, MAX_NODES, NUM_BANDS, NUM_CURVES,
+    PAN_CURVE, WIDTH_CURVE,
 };
 use crate::scope::{ScopePacket, AUX_CRUSH, AUX_DRIVE, AUX_FILTER, AUX_PAN, AUX_WIDTH, SCOPE_BINS};
 use crate::BandMode;
@@ -359,7 +359,7 @@ fn handle_input(
                         .iter()
                         .position(|n| n.x > px)
                         .unwrap_or(curve.nodes.len());
-                    if idx > 0 && idx < curve.nodes.len() {
+                    if idx > 0 && idx < curve.nodes.len() && curve.nodes.len() < MAX_NODES {
                         curve.nodes.insert(idx, CurveNode::new(px, py));
                         changed = true;
                     }
