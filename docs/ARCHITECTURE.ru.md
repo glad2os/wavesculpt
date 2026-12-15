@@ -19,20 +19,34 @@ cargo test -p wavesculpt --lib            # тесты кроссовера (с�
 wavesculpt/
 ├── Cargo.toml              # nice-plug, nice-plug-egui, egui 0.37, rtrb, triple_buffer, wide, serde
 ├── .cargo/config.toml      # alias `cargo xtask`
+├── .github/workflows/ci.yml # тесты, clippy, бандлы, проверка аллокаций (debug), pluginval, clap-validator
 ├── xtask/                  # nice-plug-xtask: сборка бандлов
+├── docs/                   # эта заметка, preview.png
 └── src/
     ├── lib.rs              # Params, Plugin, ClapPlugin, Vst3Plugin, транспорт, цикл суб-блоков
     ├── rack.rs             # Rack: порядок модулей [ModuleId; 6] в AtomicU32, фейд перестановки, Mix/Output, осциллограф
     ├── clock.rs            # PhaseClock: Host / MIDI / Audio Trigger, one-shot, де-клик ретриггера
-    ├── curve.rs            # Curve / CurveNode (Безье), решатель t(x), LUT, LfoTables, CurveBank
+    ├── curve.rs            # Curve / CurveNode (Безье), решатель t(x), LUT, LfoTables, CurveBank, MAX_NODES
+    ├── curve_store.rs      # CurveStore: кривые в состоянии плагина + публикация LUT аудио-потоку
     ├── scope.rs            # ScopePacket, rtrb-канал, ScopeCollector (аудио), ScopeScreen (GUI)
     ├── dsp/
+    │   ├── mod.rs          # объявления модулей
     │   ├── denormal.rs     # RAII FTZ/DAZ (MXCSR на x86_64, FPCR.FZ на aarch64)
     │   ├── svf.rs          # SvfX8: ZDF SVF Саймпера, 8 SIMD-лейнов с отдельной матрицей выхода у каждого
     │   ├── crossover.rs    # Lr4Crossover3: 3 полосы, LR4, all-pass-компенсация фазы
-    │   └── shaper.rs       # VolumeShaper: суб-блоки по 64 сэмпла, one-pole anti-click, SIMD-ядра f32x4
+    │   ├── shaper.rs       # VolumeShaper: суб-блоки по 64 сэмпла, one-pole anti-click, SIMD-ядра f32x4
+    │   ├── ctrl.rs         # огибающая LFO на control rate для Drive и Crush
+    │   ├── ring.rs         # стерео кольцевой буфер, дробное чтение кубическим Эрмитом
+    │   ├── timeshaper.rs   # TimeShaper: скретч, заморозка, реверс, статтер с кроссфейдом головок
+    │   ├── filtershaper.rs # FilterShaper: ZDF SVF, срез по кривой, 12/24 дБ
+    │   ├── halfband.rs     # полифазные half-band IIR 2x вверх/вниз
+    │   ├── drive.rs        # DriveShaper: 4 вейвшейпера, оверсэмплинг 2x/4x, DC-блокер
+    │   ├── crush.rs        # CrushShaper: дробные биты, S&H с дробной фазой
+    │   ├── pan.rs          # PanShaper: Equal Power и Haas
+    │   ├── width.rs        # WidthShaper: M/S по полосам, Low Mono
+    │   └── envelope.rs     # Envelope Follower и детектор транзиентов
     └── gui/
-        ├── mod.rs          # редактор: шапка, рэк, страницы ручек, ввод мыши
+        ├── mod.rs          # редактор: шапка, рэк, страницы ручек, ввод мыши и клавиатуры, масштаб
         ├── lcd.rs          # LCD-растр: примитивы, свечение, текстура, сканлайны
         ├── font.rs         # растровый шрифт 6×11 (PhosphorDesk)
         ├── plate.raw       # иллюстрация 131×123, интенсивность 0..255
