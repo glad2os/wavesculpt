@@ -57,6 +57,8 @@ jobs:
           unzip -t dist/WaveSculpt-VST3-arm64.zip
           unzip -t dist/WaveSculpt-CLAP-arm64.zip
       - name: Validate with pluginval and clap-validator
+        # bash -eo pipefail: без pipefail код pluginval терялся бы за `| tee`.
+        shell: bash
         env:
           PLUGINVAL_URL: https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
           PLUGINVAL_SHA256: 3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
@@ -77,7 +79,10 @@ jobs:
             --strictness-level 10 --timeout-ms 600000 \
             --validate target/bundled/wavesculpt.vst3 | tee target/pluginval.log
           # Повторное открытие редактора не должно терять текстуру LCD.
-          ! grep -q 'Failed to find texture' target/pluginval.log
+          if grep -q 'Failed to find texture' target/pluginval.log; then
+            echo "LCD texture lost after reopening the editor"
+            exit 1
+          fi
 
           # CLAP: все тесты, включая загрузку случайного и сохранённого состояния.
           target/tools/clapval/clap-validator validate \
