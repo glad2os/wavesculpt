@@ -315,7 +315,7 @@ mod tests {
                 smooth_ms: 1.0,
                 bands: [ctl; NUM_BANDS],
             };
-            vs.process_sub_block(&mut l, &mut r, &p, &tables, Some(ws.blocks()));
+            vs.process_sub_block(&mut l, &mut r, &p, &tables, Some(ws.blocks()), None);
             if b >= blocks / 2 {
                 out_side.extend(l.iter().zip(&r).map(|(a, b)| 0.5 * (*a - *b) as f64));
                 in_side.extend(side_in);

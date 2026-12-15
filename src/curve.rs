@@ -473,5 +473,4 @@ mod tests {
         }
         assert!(c.eval(0.99) < 0.5);
     }
-
 }

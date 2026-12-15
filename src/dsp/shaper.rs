@@ -242,6 +242,7 @@ impl VolumeShaper {
         p: &SubBlockParams,
         tables: &LfoTables,
         width: Option<&WidthBlocks>,
+        mix_dry: Option<[&mut Block; 2]>,
     ) {
         let len = l.len().min(r.len()).min(SUB_BLOCK);
         if len == 0 {
@@ -307,16 +308,32 @@ impl VolumeShaper {
         let [wet_l, wet_r] = &mut self.wet;
         if p.three_band {
             let [[low_l, low_r], [mid_l, mid_r], [high_l, high_r]] = &mut self.split;
+            // Dry Global Mix'а (вход Rack) идёт через те же all-pass, что и сумма
+            // полос, — иначе Mix < 100 % даёт провалы на частотах раздела.
+            let mut scratch = [[0.0f32; SUB_BLOCK]; 2];
+            let [md_l, md_r] = match mix_dry {
+                Some(b) => b,
+                None => {
+                    let [a, b] = &mut scratch;
+                    [a, b]
+                }
+            };
             for i in 0..SUB_BLOCK {
                 if i >= len {
                     break;
                 }
                 // i < SUB_BLOCK — компилятор доказывает границы, проверок нет.
                 self.anti_denormal = -self.anti_denormal;
-                let s = self
-                    .xover
-                    .tick(dry_l[i] + self.anti_denormal, dry_r[i] + self.anti_denormal)
-                    .to_array();
+                let ad = self.anti_denormal;
+                let (bands, md) = self.xover.tick_with_dry(
+                    dry_l[i] + ad,
+                    dry_r[i] + ad,
+                    md_l[i] + ad,
+                    md_r[i] + ad,
+                );
+                md_l[i] = md[0];
+                md_r[i] = md[1];
+                let s = bands.to_array();
                 low_l[i] = s[0];
                 low_r[i] = s[1];
                 mid_l[i] = s[2];
@@ -413,7 +430,7 @@ mod tests {
                 smooth_ms: 0.5,
                 bands: [ctl; NUM_BANDS],
             };
-            vs.process_sub_block(&mut l, &mut r, &p, &tables, None);
+            vs.process_sub_block(&mut l, &mut r, &p, &tables, None, None);
             for &y in &l {
                 if let Some(pv) = prev {
                     max_jump = max_jump.max((y - pv).abs());
@@ -454,7 +471,7 @@ mod tests {
                 smooth_ms: 1.0,
                 bands: [bypass; NUM_BANDS],
             };
-            vs.process_sub_block(&mut l, &mut r, &p, &tables, None);
+            vs.process_sub_block(&mut l, &mut r, &p, &tables, None, None);
             if blk > 100 {
                 e_in += input.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
                 e_out += l.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();

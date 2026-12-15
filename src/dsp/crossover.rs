@@ -15,6 +15,11 @@
 //! Каждая стадия — два каскадных `SvfX8`. В стадии B полосы 4/5 в первом
 //! каскаде работают как all-pass, во втором — как pass-through.
 //! Итого: 4 SIMD-тика на стерео-сэмпл вместо 14 скалярных фильтров.
+//!
+//! Свободные лейны несут dry для Global Mix: в стадии A полосы 6/7 — AP(f1),
+//! в стадии B полосы 6/7 — AP(f2). Так dry получает ту же фазу, что и сумма
+//! полос, и смешивание dry с wet не даёт провалов на частотах раздела
+//! (без этого Mix 50 % при нулевой глубине давал −19 дБ на f1 и f2).
 
 use super::svf::{SvfMode, SvfX8, BUTTERWORTH_K};
 use wide::f32x8;
@@ -36,10 +41,10 @@ pub type BandsX8 = f32x8;
 impl Lr4Crossover3 {
     pub fn new() -> Self {
         Self {
-            a1: SvfX8::new([LP, LP, HP, HP, Off, Off, Off, Off]),
-            a2: SvfX8::new([LP, LP, HP, HP, Off, Off, Off, Off]),
-            b1: SvfX8::new([LP, LP, HP, HP, AP, AP, Off, Off]),
-            b2: SvfX8::new([LP, LP, HP, HP, Pass, Pass, Off, Off]),
+            a1: SvfX8::new([LP, LP, HP, HP, Off, Off, AP, AP]),
+            a2: SvfX8::new([LP, LP, HP, HP, Off, Off, Pass, Pass]),
+            b1: SvfX8::new([LP, LP, HP, HP, AP, AP, AP, AP]),
+            b2: SvfX8::new([LP, LP, HP, HP, Pass, Pass, Pass, Pass]),
             sample_rate: 48_000.0,
         }
     }
@@ -70,15 +75,25 @@ impl Lr4Crossover3 {
 
     #[inline(always)]
     pub fn tick(&mut self, l: f32, r: f32) -> BandsX8 {
-        let xa = f32x8::from([l, r, l, r, 0.0, 0.0, 0.0, 0.0]);
+        self.tick_with_dry(l, r, 0.0, 0.0).0
+    }
+
+    /// Как `tick`, плюс dry (`dl`, `dr`) через AP(f1)·AP(f2) в свободных
+    /// лейнах — бесплатно, те же SIMD-тики.
+    #[inline(always)]
+    pub fn tick_with_dry(&mut self, l: f32, r: f32, dl: f32, dr: f32) -> (BandsX8, [f32; 2]) {
+        let xa = f32x8::from([l, r, l, r, 0.0, 0.0, dl, dr]);
         let ya = self.a2.tick(self.a1.tick(xa));
         let a = ya.to_array();
 
-        let xb = f32x8::from([a[2], a[3], a[2], a[3], a[0], a[1], 0.0, 0.0]);
+        let xb = f32x8::from([a[2], a[3], a[2], a[3], a[0], a[1], a[6], a[7]]);
         let yb = self.b2.tick(self.b1.tick(xb));
         let b = yb.to_array();
 
-        f32x8::from([b[4], b[5], b[0], b[1], b[2], b[3], 0.0, 0.0])
+        (
+            f32x8::from([b[4], b[5], b[0], b[1], b[2], b[3], 0.0, 0.0]),
+            [b[6], b[7]],
+        )
     }
 }
 

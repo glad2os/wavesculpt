@@ -171,7 +171,11 @@ pub struct Rack {
     fade_gain: f32,
     fade_step: f32,
 
+    /// Вход Rack для осциллографа (как есть).
     dry: [Block; 2],
+    /// Вход Rack для Global Mix: в режиме 3 полос VolumeShaper прогоняет его
+    /// через те же all-pass, что и сумму полос, чтобы dry и wet совпадали по фазе.
+    mix_dry: [Block; 2],
     wet: [Block; 2],
     mix_eff: Block,
 }
@@ -203,6 +207,7 @@ impl Rack {
             fade_gain: 1.0,
             fade_step: 1.0 / (REORDER_FADE_MS * 0.001 * sr),
             dry: [[0.0; SUB_BLOCK]; 2],
+            mix_dry: [[0.0; SUB_BLOCK]; 2],
             wet: [[0.0; SUB_BLOCK]; 2],
             mix_eff: [1.0; SUB_BLOCK],
         }
@@ -281,6 +286,15 @@ impl Rack {
         let [dry_l, dry_r] = &mut self.dry;
         dry_l.iter_mut().zip(l.iter()).for_each(|(d, s)| *d = *s);
         dry_r.iter_mut().zip(r.iter()).for_each(|(d, s)| *d = *s);
+        let [mix_dry_l, mix_dry_r] = &mut self.mix_dry;
+        mix_dry_l
+            .iter_mut()
+            .zip(l.iter())
+            .for_each(|(d, s)| *d = *s);
+        mix_dry_r
+            .iter_mut()
+            .zip(r.iter())
+            .for_each(|(d, s)| *d = *s);
 
         // 1. Ширина готовится заранее: она нужна слоту Volume, где бы он ни стоял.
         let width_on = self.width.prepare(&p.width, tables, len);
@@ -304,8 +318,15 @@ impl Rack {
                 }
                 ModuleId::Volume => {
                     let width = width_on.then(|| self.width.blocks());
-                    self.volume
-                        .process_sub_block(l, r, &p.volume, tables, width);
+                    let [md_l, md_r] = &mut self.mix_dry;
+                    self.volume.process_sub_block(
+                        l,
+                        r,
+                        &p.volume,
+                        tables,
+                        width,
+                        Some([md_l, md_r]),
+                    );
                 }
             }
         }
@@ -329,8 +350,9 @@ impl Rack {
         let [wet_l, wet_r] = &mut self.wet;
         wet_l.iter_mut().zip(l.iter()).for_each(|(d, s)| *d = *s);
         wet_r.iter_mut().zip(r.iter()).for_each(|(d, s)| *d = *s);
-        kernel_mix_out(wet_l, dry_l, &self.mix_eff, p.out_gain);
-        kernel_mix_out(wet_r, dry_r, &self.mix_eff, p.out_gain);
+        let [mix_dry_l, mix_dry_r] = &self.mix_dry;
+        kernel_mix_out(wet_l, mix_dry_l, &self.mix_eff, p.out_gain);
+        kernel_mix_out(wet_r, mix_dry_r, &self.mix_eff, p.out_gain);
         l.iter_mut().zip(wet_l.iter()).for_each(|(d, s)| *d = *s);
         r.iter_mut().zip(wet_r.iter()).for_each(|(d, s)| *d = *s);
 
@@ -629,5 +651,36 @@ mod tests {
             transition < bound,
             "steady {steady}, after {after}, transition {transition}"
         );
+    }
+
+    /// Global Mix в режиме 3 полос: при нулевой глубине и Mix 50 % АЧХ
+    /// плоская. Dry идёт через те же all-pass, что и сумма полос; раньше
+    /// на частотах раздела был провал −19 дБ.
+    #[test]
+    fn global_mix_is_flat_in_three_band_mode() {
+        let tables = LfoTables::from_bank(&CurveBank::default());
+        for mixv in [0.25f32, 0.5, 0.75] {
+            for f in [50.0, 100.0, 200.0, 400.0, 1000.0, 2500.0, 5000.0, 10000.0] {
+                let mut rack = Rack::new(SR);
+                rack.volume.set_crossover(200.0, 2_500.0);
+                let mixb = [mixv; SUB_BLOCK];
+                let ones = [1.0; SUB_BLOCK];
+                let mut p = params(&mixb, &ones, false, false);
+                p.volume.three_band = true;
+                let (mut e_in, mut e_out) = (0.0f64, 0.0f64);
+                for blk in 0..1500 {
+                    let mut l: Block = std::array::from_fn(|i| sine(blk * SUB_BLOCK + i, f, 0.5));
+                    let x = l;
+                    let mut r = l;
+                    rack.process_piece(&mut l, &mut r, &p, &tables, None);
+                    if blk >= 500 {
+                        e_in += x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                        e_out += l.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                    }
+                }
+                let db = 10.0 * (e_out / e_in).log10();
+                assert!(db.abs() < 0.1, "mix {mixv}, {f} Hz: {db:.2} dB");
+            }
+        }
     }
 }
