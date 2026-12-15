@@ -48,6 +48,7 @@ WaveSculpt moves a sound in time with the track. You draw one cycle of a curve, 
   - drag a node or handle to move it;
   - double-click empty space to add a node (up to 64 per curve);
   - right-click a node to delete it, or a handle to straighten its segment.
+- **Latency.** The plugin reports no latency to the host. Drive's 2x and 4x oversampling delays the signal by about 3–5 samples and Time by 2 samples (under 0.1 ms at 48 kHz); the delay varies slightly with frequency, so it isn't compensated.
 
 ## How it works
 
@@ -297,6 +298,7 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/wavesculpt.vst3 ~/L
    - **TIME, FILT, DRIVE, CRUSH, PAN, WIDTH** — модуль с тем же названием.
 3. **Цепочка модулей.** По умолчанию сигнал идёт `IN → TIME → DRIVE → CRUSH → FILTER → PAN → VOL+WID → OUT`, порядок можно менять. **VOL+WID** делит сигнал на полосы, применяет к ним кривые громкости и ширину и складывает обратно.
 4. **Модули эффектов изначально выключены.** На новом экземпляре работают только кривые громкости полос. Модуль включается переключателем на странице `01`.
+5. **Задержка.** Плагин не сообщает DAW о задержке. Оверсэмплинг Drive 2x и 4x задерживает сигнал примерно на 3–5 сэмплов, Time — на 2 сэмпла (меньше 0.1 мс при 48 кГц). Задержка немного зависит от частоты, поэтому не компенсируется.
 
 ### Элементы управления
 
