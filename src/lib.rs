@@ -784,6 +784,11 @@ pub struct WaveSculpt {
     /// Окно редактора (размер, открыто ли) и будильник перерисовки.
     window: Arc<EguiEditorState>,
     repaint: RepaintNotifier,
+
+    /// Тесты: сколько кусков обработано (проверка, что события не дробят
+    /// обработку без нужды).
+    #[cfg(test)]
+    pieces: usize,
 }
 
 impl Default for WaveSculpt {
@@ -805,6 +810,8 @@ impl Default for WaveSculpt {
             out_buf: [1.0; SUB_BLOCK],
             window: gui::window_state(),
             repaint: RepaintNotifier::new(),
+            #[cfg(test)]
+            pieces: 0,
         }
     }
 }
@@ -1053,11 +1060,15 @@ impl Plugin for WaveSculpt {
         let mut pending_audio: Option<usize> = None;
         while start < total {
             // 1. MIDI NoteOn с timing ≤ start: сэмпл-точный ретриггер.
+            //    Остальные события (и любые ноты вне режима MIDI) ничего не
+            //    меняют, поэтому вычитываются сразу и кусок не режут: иначе
+            //    плотный поток нот дробил бы обработку на куски по 1 сэмплу.
             while let Some(ev) = next_event {
-                if ev.timing() as usize > start {
+                let retrigger = sync == SyncMode::Midi && matches!(ev, NoteEvent::NoteOn { .. });
+                if retrigger && ev.timing() as usize > start {
                     break;
                 }
-                if matches!(ev, NoteEvent::NoteOn { .. }) && sync == SyncMode::Midi {
+                if retrigger {
                     self.clock.retrigger();
                     triggers += 1;
                 }
@@ -1108,7 +1119,8 @@ impl Plugin for WaveSculpt {
                 .clock
                 .piece(sync, cycle_beats, phase_inc as f64, rate_mult, one_shot);
 
-            // 5. Длина куска: до суб-блока, конца one-shot, следующего события.
+            // 5. Длина куска: до суб-блока, конца one-shot, следующего
+            //    ретриггера (в `next_event` остаются только NoteOn режима MIDI).
             let mut len = (total - start).min(SUB_BLOCK).min(piece.max_len);
             if let Some(ev) = &next_event {
                 let t = ev.timing() as usize;
@@ -1123,6 +1135,10 @@ impl Plugin for WaveSculpt {
             }
             let len = len.max(1);
             let end = start + len;
+            #[cfg(test)]
+            {
+                self.pieces += 1;
+            }
 
             // 6. Envelope Follower по исходному сигналу куска.
             match sidechain {
@@ -1355,5 +1371,161 @@ mod tests {
         let f1 = v2s_hz_then_khz(1);
         assert_eq!(f1(999.96), "1.0 kHz");
         assert_eq!(f1(440.04), "440.0 Hz");
+    }
+
+    /// Минимальный хост: транспорт, очередь нот, без фоновых задач.
+    struct TestHost {
+        transport: Transport,
+        events: std::collections::VecDeque<PluginNoteEvent<WaveSculpt>>,
+    }
+
+    impl ProcessContext<WaveSculpt> for TestHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn execute_background(&self, _task: ()) {}
+        fn execute_gui(&self, _task: ()) {}
+        fn transport(&self) -> &Transport {
+            &self.transport
+        }
+        fn next_event(&mut self) -> Option<PluginNoteEvent<WaveSculpt>> {
+            self.events.pop_front()
+        }
+        fn try_send_event(
+            &mut self,
+            event: PluginNoteEvent<WaveSculpt>,
+        ) -> Result<
+            (),
+            (
+                PluginNoteEvent<WaveSculpt>,
+                nice_plug::context::process::SendEventError,
+            ),
+        > {
+            let _ = event;
+            Ok(())
+        }
+        fn set_latency_samples(&self, _samples: u32) {}
+        fn request_restart(&self) {}
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    impl ActivateContext<WaveSculpt> for TestHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn execute(&self, _task: ()) {}
+        fn set_latency_samples(&self, _samples: u32) {}
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    fn set_param<P: Param>(param: &P, normalized: f32) {
+        unsafe {
+            let ptr = param.as_ptr();
+            ptr._internal_set_normalized_value(normalized);
+            ptr._internal_update_smoother(48_000.0, true);
+        }
+    }
+
+    /// Прогоняет плагин через настоящий `process()`: `blocks` блоков по
+    /// `block` сэмплов синуса; `notes` — ставить ли NoteOn на каждый сэмпл.
+    fn run_plugin(
+        configure: impl Fn(&WsParams),
+        blocks: usize,
+        block: usize,
+        notes: bool,
+    ) -> (Vec<f32>, usize) {
+        let mut plugin = WaveSculpt::default();
+        configure(&plugin.params);
+        let mut transport = Transport::new(48_000.0);
+        transport.playing = true;
+        transport.tempo = Some(120.0);
+        let mut host = TestHost {
+            transport,
+            events: Default::default(),
+        };
+        let config = BufferConfig {
+            sample_rate: 48_000.0,
+            min_buffer_size: None,
+            max_buffer_size: block as u32,
+            process_mode: ProcessMode::Realtime,
+        };
+        assert!(plugin.activate(&WaveSculpt::AUDIO_IO_LAYOUTS[0], &config, &mut host));
+        let mut out = Vec::with_capacity(blocks * block);
+        let mut sc_l = vec![0.0f32; block];
+        let mut sc_r = vec![0.0f32; block];
+        for b in 0..blocks {
+            let start = b * block;
+            host.transport.pos_samples = Some(start as i64);
+            host.transport.pos_beats = Some(start as f64 / 24_000.0);
+            if notes {
+                host.events = (0..block as u32)
+                    .map(|timing| NoteEvent::NoteOn {
+                        timing,
+                        voice_id: nice_plug::midi::VoiceID::Wildcard,
+                        channel: nice_plug::midi::Channel::Number(0),
+                        key: nice_plug::midi::Key::Number(60),
+                        velocity: 1.0,
+                    })
+                    .collect();
+            }
+            let mut l: Vec<f32> = (0..block)
+                .map(|i| 0.5 * ((start + i) as f32 * 0.031).sin())
+                .collect();
+            let mut r = l.clone();
+            let mut buffer = Buffer::default();
+            unsafe {
+                buffer.set_slices(block, |s| {
+                    s.clear();
+                    s.push(&mut l);
+                    s.push(&mut r);
+                });
+            }
+            let mut sc = Buffer::default();
+            unsafe {
+                sc.set_slices(block, |s| {
+                    s.clear();
+                    s.push(&mut sc_l);
+                    s.push(&mut sc_r);
+                });
+            }
+            let mut inputs = [sc];
+            let mut aux = AuxiliaryBuffers {
+                inputs: &mut inputs,
+                outputs: &mut [],
+            };
+            plugin.process(&mut buffer, &mut aux, &mut host);
+            drop(buffer);
+            out.extend_from_slice(&l);
+        }
+        (out, plugin.pieces)
+    }
+
+    /// В режиме Host ноты не перезапускают LFO, а значит не должны и дробить
+    /// обработку: блок с NoteOn на каждом сэмпле обрабатывается теми же
+    /// кусками и звучит так же, как без нот.
+    #[test]
+    fn notes_do_not_split_processing_outside_midi_sync() {
+        let configure = |p: &WsParams| {
+            set_param(&p.filter.enabled, 1.0);
+            set_param(&p.drive.enabled, 1.0);
+        };
+        let (plain, plain_pieces) = run_plugin(configure, 40, 512, false);
+        let (with_notes, note_pieces) = run_plugin(configure, 40, 512, true);
+        assert_eq!(plain_pieces, 40 * 512 / SUB_BLOCK);
+        assert_eq!(note_pieces, plain_pieces);
+        let max_diff = plain
+            .iter()
+            .zip(&with_notes)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "max difference {max_diff}");
+    }
+
+    /// В режиме MIDI каждая нота по-прежнему режет кусок на своём сэмпле.
+    #[test]
+    fn midi_sync_still_splits_on_every_note() {
+        let configure = |p: &WsParams| set_param(&p.modulation.sync, 0.5);
+        let (_, pieces) = run_plugin(configure, 4, 512, true);
+        assert_eq!(pieces, 4 * 512);
     }
 }
