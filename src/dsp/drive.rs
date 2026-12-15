@@ -165,11 +165,19 @@ pub struct DriveShaper {
     dc_r: f32,
     envelope: CtrlEnvelope,
     gain_ctrl: CtrlPoints,
+    /// Dry/Wet: смешивание идёт внутри оверсэмплинга, до даунсэмплера, чтобы
+    /// dry и wet прошли одни и те же half-band фильтры (иначе их задержки
+    /// в 3–5 сэмплов расходятся и Mix < 100 % даёт гребёнку).
     mix_smoother: Smoother<f32>,
+    /// On/Off: рампа между выходом модуля и необработанным входом. Отдельно
+    /// от Mix, потому что выход модуля задержан фильтрами и при выключении
+    /// его нужно плавно сменить на вход, а не оборвать.
+    gate_smoother: Smoother<f32>,
     sample_rate: f32,
     active: bool,
     last_os: Oversampling,
     mix: Block,
+    gate: Block,
     /// Траектория `v` (позиция на кривой Drive) — для осциллографа.
     pub env: Block,
 }
@@ -194,13 +202,16 @@ impl DriveShaper {
             envelope: CtrlEnvelope::default(),
             gain_ctrl: [1.0; CTRL_POINTS + 1],
             mix_smoother: Smoother::new(SmoothingStyle::Linear(MIX_RAMP_MS)),
+            gate_smoother: Smoother::new(SmoothingStyle::Linear(MIX_RAMP_MS)),
             sample_rate: sr,
             active: false,
             last_os: Oversampling::Off,
             mix: [0.0; SUB_BLOCK],
+            gate: [0.0; SUB_BLOCK],
             env: [1.0; SUB_BLOCK],
         };
-        s.mix_smoother.reset(0.0);
+        s.mix_smoother.reset(1.0);
+        s.gate_smoother.reset(0.0);
         s
     }
 
@@ -215,8 +226,8 @@ impl DriveShaper {
     }
 
     pub fn snap_mix(&mut self, enabled: bool, mix: f32) {
-        self.mix_smoother
-            .reset(if enabled { mix.clamp(0.0, 1.0) } else { 0.0 });
+        self.mix_smoother.reset(mix.clamp(0.0, 1.0));
+        self.gate_smoother.reset(if enabled { 1.0 } else { 0.0 });
     }
 
     pub fn is_active(&self) -> bool {
@@ -234,14 +245,13 @@ impl DriveShaper {
         if len == 0 {
             return;
         }
-        let target_mix = if p.enabled {
-            p.mix.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.mix_smoother.set_target(self.sample_rate, target_mix);
+        self.mix_smoother
+            .set_target(self.sample_rate, p.mix.clamp(0.0, 1.0));
         self.mix_smoother.next_block(&mut self.mix, len);
-        if self.mix_smoother.steps_left() <= 0 && self.mix_smoother.previous_value() <= 0.0 {
+        self.gate_smoother
+            .set_target(self.sample_rate, if p.enabled { 1.0 } else { 0.0 });
+        self.gate_smoother.next_block(&mut self.gate, len);
+        if self.gate_smoother.steps_left() <= 0 && self.gate_smoother.previous_value() <= 0.0 {
             if self.active {
                 self.reset();
             }
@@ -308,36 +318,42 @@ impl DriveShaper {
     }
 
     /// Внутренний цикл. `F` — константа компиляции, ветка по ней исчезает.
+    ///
+    /// Dry/Wet смешивается на оверсэмплинговой частоте: `a + (shape(a·g) − a)·mix`,
+    /// где `a` — апсэмплированный вход. Дальше dry и wet проходят один
+    /// даунсэмплер и DC-блокер, поэтому совпадают по фазе при любом Mix.
     #[inline(always)]
     fn run_os<S: Shape, const F: usize>(&mut self, l: &mut [f32], r: &mut [f32]) {
         let dc_r = self.dc_r;
-        for (i, ((sl, sr), mix)) in l
+        for (i, (((sl, sr), mix), gate)) in l
             .iter_mut()
             .zip(r.iter_mut())
             .zip(self.mix.iter())
+            .zip(self.gate.iter())
             .enumerate()
         {
-            let g = lerp_ctrl(&self.gain_ctrl, i);
+            let g = f32x4::splat(lerp_ctrl(&self.gain_ctrl, i));
+            let m = f32x4::splat(*mix);
+            let blend = |a: f32x4| a + (S::apply(a * g) - a) * m;
             let (dl, dr) = (*sl, *sr);
-            let (xl, xr) = (dl * g, dr * g);
 
-            let wet: [f32; 2] = if F == 1 {
-                let y = S::apply(f32x4::from([xl, xr, 0.0, 0.0])).to_array();
+            let y: [f32; 2] = if F == 1 {
+                let y = blend(f32x4::from([dl, dr, 0.0, 0.0])).to_array();
                 [y[0], y[1]]
             } else if F == 2 {
                 // [L0 R0 L1 R1] на 2fs — один SIMD-вызов вейвшейпера.
-                let up = self.up1.process(xl, xr);
-                self.down1.process(S::apply(up))
+                let up = self.up1.process(dl, dr);
+                self.down1.process(blend(up))
             } else {
-                let a = self.up1.process(xl, xr).to_array();
+                let a = self.up1.process(dl, dr).to_array();
                 let a0 = self.up2.process(a[0], a[1]);
                 let a1 = self.up2.process(a[2], a[3]);
-                Self::decimate_4x(&mut self.down2, &mut self.down1, S::apply(a0), S::apply(a1))
+                Self::decimate_4x(&mut self.down2, &mut self.down1, blend(a0), blend(a1))
             };
 
-            let w = self.dc.tick(wet, dc_r);
-            *sl = dl + (w[0] - dl) * *mix;
-            *sr = dr + (w[1] - dr) * *mix;
+            let w = self.dc.tick(y, dc_r);
+            *sl = dl + (w[0] - dl) * *gate;
+            *sr = dr + (w[1] - dr) * *gate;
         }
     }
 }
@@ -470,6 +486,89 @@ mod tests {
             let db = decimate_4x_level_db(f);
             eprintln!("4x decimation: {f} of 4fs → {db:.1} dB");
             assert!(db < -60.0, "{f} of 4fs: {db:.1} dB");
+        }
+    }
+
+    fn linear_params(os: Oversampling, enabled: bool, mix: f32) -> DriveParams {
+        DriveParams {
+            enabled,
+            algo: DriveAlgo::HardClip,
+            oversampling: os,
+            phase_start: 0.0,
+            phase_inc: 0.0,
+            drive_min_db: 0.0,
+            drive_max_db: 0.0,
+            mix,
+            smooth_ms: 1.0,
+        }
+    }
+
+    /// Уровень (дБ) синуса `f` Гц через Drive в линейном режиме (0 дБ,
+    /// амплитуда 0.3 < 1: hard clip не срабатывает).
+    fn drive_level_db(os: Oversampling, mix: f32, f: f64) -> f64 {
+        let tables = LfoTables::from_curves(&crate::curve::CurveBank::default().curves);
+        let mut d = DriveShaper::new(48_000.0);
+        d.snap_mix(true, mix);
+        let p = linear_params(os, true, mix);
+        let (mut e_in, mut e_out) = (0.0f64, 0.0f64);
+        for b in 0..600 {
+            let mut l: [f32; SUB_BLOCK] = std::array::from_fn(|i| {
+                let n = (b * SUB_BLOCK + i) as f64;
+                (0.3 * (std::f64::consts::TAU * f * n / 48_000.0).sin()) as f32
+            });
+            let x = l;
+            let mut r = l;
+            d.process_sub_block(&mut l, &mut r, &p, &tables);
+            if b >= 200 {
+                e_in += x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                e_out += l.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+            }
+        }
+        10.0 * (e_out / e_in).log10()
+    }
+
+    /// Dry и wet проходят одни и те же фильтры передискретизации: Mix < 100 %
+    /// не даёт гребёнки (раньше задержка wet 3–5 сэмплов против dry давала
+    /// провал около 7 кГц при Mix 50 % и 2x).
+    #[test]
+    fn drive_mix_has_no_comb_filter() {
+        for os in [Oversampling::Off, Oversampling::X2, Oversampling::X4] {
+            for mix in [0.25f32, 0.5, 0.75] {
+                for f in [200.0, 1_000.0, 5_000.0, 7_000.0, 10_000.0, 15_000.0] {
+                    let db = drive_level_db(os, mix, f);
+                    assert!(db.abs() < 0.3, "{os:?}, mix {mix}, {f} Hz: {db:.2} dB");
+                }
+            }
+        }
+    }
+
+    /// Включение и выключение модуля на ходу — без щелчка, хотя путь через
+    /// оверсэмплинг задерживает сигнал на несколько сэмплов.
+    #[test]
+    fn drive_on_off_is_click_free() {
+        let tables = LfoTables::from_curves(&crate::curve::CurveBank::default().curves);
+        for os in [Oversampling::X2, Oversampling::X4] {
+            let mut d = DriveShaper::new(48_000.0);
+            d.snap_mix(false, 1.0);
+            let mut prev = 0.0f32;
+            let mut max_step = 0.0f32;
+            for b in 0..400 {
+                let enabled = (100..250).contains(&b);
+                let p = linear_params(os, enabled, 1.0);
+                let mut l: [f32; SUB_BLOCK] = std::array::from_fn(|i| {
+                    let n = (b * SUB_BLOCK + i) as f64;
+                    (0.3 * (std::f64::consts::TAU * 200.0 * n / 48_000.0).sin()) as f32
+                });
+                let mut r = l;
+                d.process_sub_block(&mut l, &mut r, &p, &tables);
+                for x in l {
+                    max_step = max_step.max((x - prev).abs());
+                    prev = x;
+                }
+            }
+            // Синус 200 Гц, амплитуда 0.3: наибольший шаг между сэмплами
+            // 0.3·2π·200/48000 ≈ 0.0079. Скачок задержки дал бы заметно больше.
+            assert!(max_step < 0.0095, "{os:?}: step {max_step}");
         }
     }
 }
