@@ -72,13 +72,13 @@ jobs:
         # обработки звука. Release-бандлы ниже собираются поверх этих.
         shell: bash
         run: |
-          cargo xtask bundle wavesculpt
+          cargo xtask bundle wavesculpt --locked
           target/tools/clapval/clap-validator validate target/bundled/wavesculpt.clap
           target/tools/pluginval/pluginval.app/Contents/MacOS/pluginval \
             --strictness-level 10 --timeout-ms 600000 \
             --validate target/bundled/wavesculpt.vst3
       - name: Build the release bundles
-        run: cargo xtask bundle wavesculpt --release
+        run: cargo xtask bundle wavesculpt --release --locked
       - name: Check signatures and packaging
         run: |
           codesign --verify --strict --deep target/bundled/wavesculpt.vst3
