@@ -65,6 +65,52 @@ pub struct EditorState {
     pub flash_until: f64,
     /// Страница ручек: 0 — модуль, 1 — Global, 2 — Trigger.
     pub page: usize,
+    /// Открыто меню масштаба.
+    pub zoom_menu: bool,
+    /// Ввод значения с клавиатуры.
+    pub editing: Option<Editing>,
+    /// Экранный прямоугольник и id поля ввода (с прошлого кадра).
+    pub edit_box: Option<(Rect, egui::Id)>,
+    /// Сообщение в нижней строке и время, до которого его показывать.
+    pub notice: Option<(String, f64)>,
+}
+
+/// Редактируемый слот: страница, кривая (для страницы модуля), позиция.
+pub struct Editing {
+    pub page: usize,
+    pub band: usize,
+    /// Позиция в строке; `i32::MAX` — последний слот страницы.
+    pub slot: i32,
+    pub text: String,
+    /// Текст ещё не трогали: первый символ заменяет его целиком.
+    pub fresh: bool,
+    pub started: bool,
+}
+
+/// Клавиши, накопленные за кадр (только во время ввода).
+#[derive(Default)]
+struct Keys {
+    typed: String,
+    backspace: u32,
+    enter: bool,
+    escape: bool,
+    tab: i32,
+}
+
+/// Шаги масштаба окна, % (100% = LCD × 2).
+const ZOOMS: [u32; 4] = [75, 100, 125, 150];
+
+pub fn zoom_size(pct: u32) -> (u32, u32) {
+    (LCD_W as u32 * pct / 50, LCD_H as u32 * pct / 50)
+}
+
+fn current_zoom(size: (u32, u32)) -> u32 {
+    let pct = size.0 as f32 * 50.0 / LCD_W as f32;
+    ZOOMS
+        .iter()
+        .copied()
+        .min_by(|a, b| (*a as f32 - pct).abs().total_cmp(&(*b as f32 - pct).abs()))
+        .unwrap_or(100)
 }
 
 struct Gui {
@@ -93,6 +139,10 @@ pub fn create(
             last_triggers: 0,
             flash_until: 0.0,
             page: 0,
+            zoom_menu: false,
+            editing: None,
+            edit_box: None,
+            notice: None,
         },
     };
     create_egui_editor(
@@ -131,6 +181,9 @@ fn frame(ctx: &egui::Context, setter: &ParamSetter, gui: &mut Gui) {
                 view,
                 lcd,
                 setter,
+                keys: Keys::default(),
+                hint: None,
+                edit_seen: false,
             };
             p.draw(state);
             let painter = p.ui.painter().clone();
@@ -146,6 +199,11 @@ struct Panel<'a, 'b> {
     view: View,
     lcd: &'a mut Lcd,
     setter: &'a ParamSetter<'b>,
+    keys: Keys,
+    /// Подсказка нижней строки (во время ввода — диапазон параметра).
+    hint: Option<String>,
+    /// Редактируемый слот был нарисован в этом кадре.
+    edit_seen: bool,
 }
 
 impl Panel<'_, '_> {
@@ -157,6 +215,7 @@ impl Panel<'_, '_> {
             state.flash_until = now + 0.08;
         }
         let flash = now < state.flash_until;
+        self.begin_input(state);
 
         self.header(state, flash);
         self.lcd.hline(10, 41, 560, FULL);
@@ -165,16 +224,245 @@ impl Panel<'_, '_> {
         self.scope(state);
         self.chain(state);
         self.pages(state);
+        self.end_input(state);
         self.lcd.hline(10, 350, 560, FULL);
-        self.lcd.text(
-            10,
-            356,
-            "NODE: DRAG / DBL-CLICK ADD / R-CLICK DEL    KNOB: SHIFT FINE / DBL RESET",
-            1,
-            DIM,
-        );
+        let notice = state
+            .notice
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(n, _)| n.clone());
+        let (line, v) = match (notice, self.hint.take()) {
+            (Some(n), _) => (n, FULL),
+            (None, Some(h)) => (h, FULL),
+            (None, None) => (
+                "NODE: DRAG / DBL ADD / R-CLK DEL    KNOB: SHIFT FINE / CLICK VALUE = TYPE"
+                    .to_string(),
+                DIM,
+            ),
+        };
+        // Строка до версии (x = 470): не больше 76 символов, обрезка без сжатия.
+        let line: String = lcd::sanitize(&line).chars().take(76).collect();
+        self.lcd.text(10, 356, &line, 1, v);
+        self.zoom(state);
+    }
+
+    // ── Масштаб ───────────────────────────────────────────────────────────
+
+    fn zoom(&mut self, state: &mut EditorState) {
+        let egui_state = state.params.editor_state.clone();
+        let pct = current_zoom(egui_state.size());
         self.lcd
-            .text(534, 356, concat!("V", env!("CARGO_PKG_VERSION")), 1, DIM);
+            .text(470, 356, concat!("V", env!("CARGO_PKG_VERSION")), 1, DIM);
+        let r = self.click("zoom", 522, 353, 48, 16);
+        if r.clicked() {
+            state.zoom_menu = !state.zoom_menu;
+        }
+        self.lcd
+            .button(522, 353, 48, 16, &format!("{}%", pct), state.zoom_menu);
+        if !state.zoom_menu {
+            return;
+        }
+        // Меню вверх от кнопки; регистрируется последним, поэтому лежит
+        // поверх ручек и для мыши.
+        let top = 353 - ZOOMS.len() as i32 * 16 - 2;
+        self.lcd
+            .fill(520, top - 2, 52, ZOOMS.len() as i32 * 16 + 3, 0);
+        self.lcd
+            .frame(520, top - 2, 52, ZOOMS.len() as i32 * 16 + 3, FULL);
+        let mut over_menu = r.hovered();
+        for (i, z) in ZOOMS.iter().rev().enumerate() {
+            let y = top + i as i32 * 16;
+            let opt = self.click(&format!("zoom{}", z), 522, y, 48, 15);
+            over_menu |= opt.hovered();
+            if opt.clicked() {
+                egui_state.set_requested_size(zoom_size(*z));
+                state.zoom_menu = false;
+            }
+            self.lcd
+                .button(522, y, 48, 15, &format!("{}%", z), *z == pct);
+        }
+        let pressed = self.ui.input(|i| i.pointer.any_pressed());
+        if pressed && !over_menu {
+            state.zoom_menu = false;
+        }
+    }
+
+    // ── Ввод с клавиатуры ─────────────────────────────────────────────────
+
+    /// Собирает клавиши кадра; щелчок мимо поля ввода отменяет ввод.
+    fn begin_input(&mut self, state: &mut EditorState) {
+        if state.editing.is_none() {
+            return;
+        }
+        let (pressed, pos) = self
+            .ui
+            .input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
+        if pressed {
+            let inside = matches!((state.edit_box, pos), (Some((r, _)), Some(p)) if r.contains(p));
+            if !inside {
+                self.stop_editing(state);
+                return;
+            }
+        }
+        self.keys = self.ui.input(|i| {
+            let mut k = Keys::default();
+            for e in &i.events {
+                match e {
+                    egui::Event::Text(t) => k.typed.push_str(t),
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => match key {
+                        egui::Key::Backspace => k.backspace += 1,
+                        egui::Key::Enter => k.enter = true,
+                        egui::Key::Escape => k.escape = true,
+                        egui::Key::Tab => k.tab = if modifiers.shift { -1 } else { 1 },
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            k
+        });
+    }
+
+    /// Ввод, слот которого больше не виден (сменили страницу или кривую),
+    /// закрывается. Только что созданный Tab-переходом ждёт один кадр.
+    fn end_input(&mut self, state: &mut EditorState) {
+        if !self.edit_seen && state.editing.as_ref().is_some_and(|e| e.started) {
+            self.stop_editing(state);
+        }
+    }
+
+    fn stop_editing(&mut self, state: &mut EditorState) {
+        if let Some((_, id)) = state.edit_box.take() {
+            self.ui.memory_mut(|m| m.surrender_focus(id));
+        }
+        state.editing = None;
+    }
+
+    fn start_editing(&self, state: &mut EditorState, page: usize, slot: i32) {
+        state.editing = Some(Editing {
+            page,
+            band: state.selected_band,
+            slot,
+            text: String::new(),
+            fresh: true,
+            started: false,
+        });
+    }
+
+    /// Обрабатывает ввод для слота `idx`. Возвращает текст поля, если этот
+    /// слот сейчас редактируется.
+    fn edit<P: Param>(
+        &mut self,
+        state: &mut EditorState,
+        row: &Row,
+        idx: i32,
+        p: &P,
+        resp: &Response,
+    ) -> Option<String> {
+        let page = state.page;
+        if !editing_here(state, row, idx) {
+            return None;
+        }
+        self.edit_seen = true;
+        let id = resp.id;
+        state.edit_box = Some((resp.rect, id));
+        self.ui.memory_mut(|m| {
+            m.request_focus(id);
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        let keys = std::mem::take(&mut self.keys);
+        let ed = state.editing.as_mut()?;
+        ed.slot = idx;
+        if !ed.started {
+            ed.text = p.normalized_value_to_string(p.unmodulated_normalized_value(), false);
+            ed.fresh = true;
+            ed.started = true;
+        }
+        let typed: String = keys
+            .typed
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .collect();
+        if !typed.is_empty() {
+            if ed.fresh {
+                ed.text.clear();
+            }
+            ed.fresh = false;
+            for c in typed.chars() {
+                if ed.text.len() < 16 {
+                    ed.text.push(c);
+                }
+            }
+        }
+        for _ in 0..keys.backspace {
+            if ed.fresh {
+                ed.text.clear();
+                ed.fresh = false;
+            } else {
+                ed.text.pop();
+            }
+        }
+        self.hint = Some(format!(
+            "ENTER OK / ESC CANCEL / TAB NEXT   RANGE {} .. {}",
+            p.normalized_value_to_string(0.0, true),
+            p.normalized_value_to_string(1.0, true)
+        ));
+        let text = ed.text.clone();
+        let fresh = ed.fresh;
+
+        if keys.escape {
+            self.stop_editing(state);
+            return None;
+        }
+        if keys.enter || keys.tab != 0 {
+            if !fresh {
+                match parse_value(p, &text) {
+                    Some(v) => {
+                        self.setter.begin_set_parameter(p);
+                        self.setter.set_parameter_normalized(p, v);
+                        self.setter.end_set_parameter(p);
+                    }
+                    None => {
+                        let now = self.ui.input(|i| i.time);
+                        state.notice = Some((format!("BAD VALUE: {}", text), now + 1.5));
+                        if let Some(ed) = state.editing.as_mut() {
+                            ed.fresh = true;
+                        }
+                        return Some(text);
+                    }
+                }
+            }
+            self.stop_editing(state);
+            if keys.tab != 0 {
+                let next = idx + keys.tab;
+                if next >= row.n {
+                    let page = (page + 1) % 3;
+                    state.page = page;
+                    self.start_editing(state, page, 0);
+                } else if next < 0 {
+                    let page = (page + 2) % 3;
+                    state.page = page;
+                    self.start_editing(state, page, i32::MAX);
+                } else {
+                    self.start_editing(state, page, next);
+                }
+            }
+            return None;
+        }
+        Some(text)
     }
 
     // ── Ввод ──────────────────────────────────────────────────────────────
@@ -424,91 +712,91 @@ impl Panel<'_, '_> {
         match state.page {
             1 => {
                 row.begin(7);
-                self.choice(&mut row, &p.rate, "RATE");
-                self.choice(&mut row, &p.mode, "MODE");
-                self.dial(&mut row, &p.xover_low, "LOW X");
-                self.dial(&mut row, &p.xover_high, "HIGH X");
-                self.dial(&mut row, &p.smooth, "SMOOTH");
-                self.dial(&mut row, &p.mix, "MIX");
-                self.dial(&mut row, &p.output_gain, "OUTPUT");
+                self.choice(state, &mut row, &p.rate, "RATE");
+                self.choice(state, &mut row, &p.mode, "MODE");
+                self.dial(state, &mut row, &p.xover_low, "LOW X");
+                self.dial(state, &mut row, &p.xover_high, "HIGH X");
+                self.dial(state, &mut row, &p.smooth, "SMOOTH");
+                self.dial(state, &mut row, &p.mix, "MIX");
+                self.dial(state, &mut row, &p.output_gain, "OUTPUT");
             }
             2 => {
                 let m = &p.modulation;
                 row.begin(11);
-                self.choice(&mut row, &m.sync, "SYNC");
-                self.choice(&mut row, &m.one_shot, "1-SHOT");
-                self.choice(&mut row, &m.source, "SOURCE");
-                self.choice(&mut row, &m.detector, "DETECT");
-                self.dial(&mut row, &m.attack, "ATTACK");
-                self.dial(&mut row, &m.release, "RELEASE");
-                self.dial(&mut row, &m.env_gain, "GAIN");
-                self.dial(&mut row, &m.threshold, "THRESH");
-                self.dial(&mut row, &m.hold, "HOLD");
-                self.dial(&mut row, &m.env_to_depth, "E>DEPTH");
-                self.dial(&mut row, &m.env_to_rate, "E>RATE");
+                self.choice(state, &mut row, &m.sync, "SYNC");
+                self.choice(state, &mut row, &m.one_shot, "1-SHOT");
+                self.choice(state, &mut row, &m.source, "SOURCE");
+                self.choice(state, &mut row, &m.detector, "DETECT");
+                self.dial(state, &mut row, &m.attack, "ATTACK");
+                self.dial(state, &mut row, &m.release, "RELEASE");
+                self.dial(state, &mut row, &m.env_gain, "GAIN");
+                self.dial(state, &mut row, &m.threshold, "THRESH");
+                self.dial(state, &mut row, &m.hold, "HOLD");
+                self.dial(state, &mut row, &m.env_to_depth, "E>DEPTH");
+                self.dial(state, &mut row, &m.env_to_rate, "E>RATE");
             }
             _ => match state.selected_band {
                 TIME_CURVE => {
                     let t = &p.time;
                     row.begin(4);
-                    self.choice(&mut row, &t.enabled, "TIME");
-                    self.dial(&mut row, &t.range, "RANGE");
-                    self.dial(&mut row, &t.mix, "MIX");
-                    self.dial(&mut row, &t.xfade, "X-FADE");
+                    self.choice(state, &mut row, &t.enabled, "TIME");
+                    self.dial(state, &mut row, &t.range, "RANGE");
+                    self.dial(state, &mut row, &t.mix, "MIX");
+                    self.dial(state, &mut row, &t.xfade, "X-FADE");
                 }
                 FILTER_CURVE => {
                     let f = &p.filter;
                     row.begin(7);
-                    self.choice(&mut row, &f.enabled, "FILTER");
-                    self.choice(&mut row, &f.kind, "TYPE");
-                    self.choice(&mut row, &f.slope, "SLOPE");
-                    self.dial(&mut row, &f.f_min, "MIN");
-                    self.dial(&mut row, &f.f_max, "MAX");
-                    self.dial(&mut row, &f.resonance, "RESO");
-                    self.dial(&mut row, &f.mix, "MIX");
+                    self.choice(state, &mut row, &f.enabled, "FILTER");
+                    self.choice(state, &mut row, &f.kind, "TYPE");
+                    self.choice(state, &mut row, &f.slope, "SLOPE");
+                    self.dial(state, &mut row, &f.f_min, "MIN");
+                    self.dial(state, &mut row, &f.f_max, "MAX");
+                    self.dial(state, &mut row, &f.resonance, "RESO");
+                    self.dial(state, &mut row, &f.mix, "MIX");
                 }
                 DRIVE_CURVE => {
                     let d = &p.drive;
                     row.begin(6);
-                    self.choice(&mut row, &d.enabled, "DRIVE");
-                    self.choice(&mut row, &d.kind, "TYPE");
-                    self.choice(&mut row, &d.oversampling, "OVERSMPL");
-                    self.dial(&mut row, &d.drive_min, "MIN");
-                    self.dial(&mut row, &d.drive_max, "MAX");
-                    self.dial(&mut row, &d.mix, "MIX");
+                    self.choice(state, &mut row, &d.enabled, "DRIVE");
+                    self.choice(state, &mut row, &d.kind, "TYPE");
+                    self.choice(state, &mut row, &d.oversampling, "OVERSMPL");
+                    self.dial(state, &mut row, &d.drive_min, "MIN");
+                    self.dial(state, &mut row, &d.drive_max, "MAX");
+                    self.dial(state, &mut row, &d.mix, "MIX");
                 }
                 CRUSH_CURVE => {
                     let c = &p.crush;
                     row.begin(5);
-                    self.choice(&mut row, &c.enabled, "CRUSH");
-                    self.dial(&mut row, &c.bits, "BITS");
-                    self.dial(&mut row, &c.rate, "RATE");
-                    self.choice(&mut row, &c.smooth_steps, "LINEAR");
-                    self.dial(&mut row, &c.mix, "MIX");
+                    self.choice(state, &mut row, &c.enabled, "CRUSH");
+                    self.dial(state, &mut row, &c.bits, "BITS");
+                    self.dial(state, &mut row, &c.rate, "RATE");
+                    self.choice(state, &mut row, &c.smooth_steps, "LINEAR");
+                    self.dial(state, &mut row, &c.mix, "MIX");
                 }
                 PAN_CURVE => {
                     let s = &p.pan;
                     row.begin(4);
-                    self.choice(&mut row, &s.enabled, "PAN");
-                    self.choice(&mut row, &s.mode, "MODE");
-                    self.dial(&mut row, &s.depth, "DEPTH");
-                    self.dial(&mut row, &s.haas_ms, "HAAS");
+                    self.choice(state, &mut row, &s.enabled, "PAN");
+                    self.choice(state, &mut row, &s.mode, "MODE");
+                    self.dial(state, &mut row, &s.depth, "DEPTH");
+                    self.dial(state, &mut row, &s.haas_ms, "HAAS");
                 }
                 WIDTH_CURVE => {
                     let w = &p.width;
                     row.begin(5);
-                    self.choice(&mut row, &w.enabled, "WIDTH");
-                    self.choice(&mut row, &w.mod_low, "MOD LOW");
-                    self.choice(&mut row, &w.mod_mid, "MOD MID");
-                    self.choice(&mut row, &w.mod_high, "MOD HIGH");
-                    self.choice(&mut row, &w.low_mono, "LOW MONO");
+                    self.choice(state, &mut row, &w.enabled, "WIDTH");
+                    self.choice(state, &mut row, &w.mod_low, "MOD LOW");
+                    self.choice(state, &mut row, &w.mod_mid, "MOD MID");
+                    self.choice(state, &mut row, &w.mod_high, "MOD HIGH");
+                    self.choice(state, &mut row, &w.low_mono, "LOW MONO");
                 }
                 b => {
                     if let Some(band) = p.bands.get(b.min(NUM_BANDS - 1)) {
                         row.begin(3);
-                        self.dial(&mut row, &band.depth, "DEPTH");
-                        self.dial(&mut row, &band.mix, "BAND MIX");
-                        self.choice(&mut row, &band.bypass, "BYPASS");
+                        self.dial(state, &mut row, &band.depth, "DEPTH");
+                        self.dial(state, &mut row, &band.mix, "BAND MIX");
+                        self.choice(state, &mut row, &band.bypass, "BYPASS");
                     }
                 }
             },
@@ -517,11 +805,30 @@ impl Panel<'_, '_> {
 
     /// Точечная ручка как в Phosphor Kick: шкала из точек, дуга значения,
     /// стрелка, значение снизу (инверсно во время перетаскивания).
-    fn dial<P: Param>(&mut self, row: &mut Row, p: &P, label: &str) {
+    fn dial<P: Param>(&mut self, state: &mut EditorState, row: &mut Row, p: &P, label: &str) {
+        let idx = row.i;
         let (cx, w) = row.next();
         let top = ROW_TOP;
-        let resp = self.area(p.name(), cx - w / 2, top, w, 70, Sense::click_and_drag());
+        let resp = self.area(p.name(), cx - w / 2, top, w, 54, Sense::click_and_drag());
         let id = resp.id;
+        let value_key = format!("{}#value", p.name());
+        let vresp = self
+            .area(
+                &value_key,
+                cx - w / 2 + 2,
+                top + 55,
+                w - 4,
+                14,
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::Text);
+        // Enter/пробел на поле в фокусе egui тоже считает щелчком —
+        // во время ввода щелчок по своему полю ввод не перезапускает.
+        if vresp.clicked() && !editing_here(state, row, idx) {
+            self.stop_editing(state);
+            self.start_editing(state, state.page, idx);
+        }
+        let editing = self.edit(state, row, idx, p, &vresp);
 
         if resp.drag_started() {
             self.setter.begin_set_parameter(p);
@@ -590,8 +897,14 @@ impl Panel<'_, '_> {
         }
         self.lcd.fill(cx - 1, cy - 1, 3, 3, FULL);
 
-        let text = fit(&p.normalized_value_to_string(value, true), (w - 4) / 6);
-        let active = resp.dragged() || resp.hovered();
+        let max = (w - 4) / 6;
+        let (text, active) = match editing {
+            Some(t) => (self.cursor_text(&t, max), true),
+            None => (
+                fit(&p.normalized_value_to_string(value, true), max),
+                resp.dragged() || resp.hovered() || vresp.hovered(),
+            ),
+        };
         if active {
             self.lcd.fill(cx - w / 2 + 2, top + 55, w - 4, 14, FULL);
         }
@@ -599,22 +912,48 @@ impl Panel<'_, '_> {
             .centered(cx, top + 57, &text, if active { 0 } else { FULL });
     }
 
+    /// Хвост введённого текста с мигающим курсором.
+    fn cursor_text(&self, text: &str, max: i32) -> String {
+        let blink = (self.ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
+        let mut s = lcd::sanitize(text);
+        s.push(if blink { '_' } else { ' ' });
+        let n = s.chars().count();
+        s.chars()
+            .skip(n.saturating_sub(max.max(1) as usize))
+            .collect()
+    }
+
     /// Дискретный параметр (enum / bool): кнопка, щелчок — следующее значение,
     /// правый щелчок — предыдущее. Bool «включено» — залитая кнопка.
-    fn choice<P: Param>(&mut self, row: &mut Row, p: &P, label: &str) {
+    fn choice<P: Param>(&mut self, state: &mut EditorState, row: &mut Row, p: &P, label: &str) {
+        let idx = row.i;
         let (cx, w) = row.next();
         let top = ROW_TOP;
         let bw = w - 4;
         let resp = self.click(p.name(), cx - bw / 2, top + 22, bw, 22);
-        self.cycle(&resp, p);
+        let was_editing = editing_here(state, row, idx);
+        let editing = self.edit(state, row, idx, p, &resp);
+        if !was_editing {
+            self.cycle(&resp, p);
+        }
         self.lcd.centered(cx, top, label, FULL);
         let norm = p.modulated_normalized_value();
         let is_bool = p.step_count() == Some(1)
             && p.normalized_value_to_string(1.0, false)
                 .eq_ignore_ascii_case("on");
-        let text = fit(&p.normalized_value_to_string(norm, true), (bw - 2) / 6);
-        self.lcd
-            .button(cx - bw / 2, top + 22, bw, 22, &text, is_bool && norm > 0.5);
+        let max = (bw - 2) / 6;
+        match &editing {
+            Some(t) => {
+                let t = self.cursor_text(t, max);
+                self.lcd.fill(cx - bw / 2, top + 22, bw, 22, FULL);
+                self.lcd.centered(cx, top + 27, &t, 0);
+            }
+            None => {
+                let text = fit(&p.normalized_value_to_string(norm, true), max);
+                self.lcd
+                    .button(cx - bw / 2, top + 22, bw, 22, &text, is_bool && norm > 0.5);
+            }
+        }
         // Индикатор позиции: по точке на значение.
         let n = p.step_count().unwrap_or(1) as i32;
         let i = (norm * n as f32).round() as i32;
@@ -671,6 +1010,85 @@ fn fit(s: &str, max: i32) -> String {
     }
     let first = s.split_whitespace().next().unwrap_or("");
     first.chars().take(max).collect()
+}
+
+/// Редактируется ли слот `idx` текущей страницы.
+fn editing_here(state: &EditorState, row: &Row, idx: i32) -> bool {
+    state.editing.as_ref().is_some_and(|e| {
+        e.page == state.page
+            && (state.page != 0 || e.band == state.selected_band)
+            && (e.slot == idx || (e.slot >= row.n && idx == row.n - 1))
+    })
+}
+
+/// Разбор введённого значения: парсер параметра (Гц/кГц, %, дБ…), затем
+/// числовая часть, затем имя варианта enum / ON-OFF.
+fn parse_value<P: Param>(p: &P, text: &str) -> Option<f32> {
+    // Запятая между цифрами — десятичный разделитель («12,5»); «A4, +10»
+    // (нота и центы) не трогаем.
+    let raw: Vec<char> = text.trim().chars().collect();
+    let t: String = raw
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let digits = i > 0
+                && raw.get(i - 1).is_some_and(|c| c.is_ascii_digit())
+                && raw.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+            if *c == ',' && digits {
+                '.'
+            } else {
+                *c
+            }
+        })
+        .collect();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    // «2.5k» → «2.5khz»: парсер nih-plug умножает только при суффиксе kHz.
+    let khz = if lower.ends_with('k') {
+        format!("{}hz", lower)
+    } else {
+        lower.clone()
+    };
+    for cand in [khz.as_str(), t.as_str(), lower.as_str()] {
+        if let Some(v) = p.string_to_normalized_value(cand) {
+            return Some(v.clamp(0.0, 1.0));
+        }
+    }
+    if let Some(n) = p.step_count() {
+        let key = lcd::sanitize(&t).replace(' ', "");
+        let mut prefix = None;
+        for k in 0..=n {
+            let norm = k as f32 / n.max(1) as f32;
+            let name = lcd::sanitize(&p.normalized_value_to_string(norm, false)).replace(' ', "");
+            if name == key {
+                return Some(norm);
+            }
+            if prefix.is_none() && name.starts_with(&key) {
+                prefix = Some(norm);
+            }
+        }
+        if n == 1 {
+            match key.as_str() {
+                "1" | "TRUE" | "YES" => return Some(1.0),
+                "0" | "FALSE" | "NO" => return Some(0.0),
+                _ => {}
+            }
+        }
+        if prefix.is_some() {
+            return prefix;
+        }
+    }
+    let num: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+        .collect();
+    if num.is_empty() || num == t {
+        return None;
+    }
+    p.string_to_normalized_value(&num)
+        .map(|v| v.clamp(0.0, 1.0))
 }
 
 fn module_label(m: ModuleId) -> &'static str {
@@ -744,6 +1162,300 @@ mod tests {
     }
 
     #[test]
+    fn parse_typed_values() {
+        let p = WsParams::default();
+        let plain = |v: f32, param: &FloatParam| param.preview_plain(v);
+        let f = &p.filter;
+        assert!((plain(parse_value(&f.f_max, "2.5k").unwrap(), &f.f_max) - 2500.0).abs() < 1.0);
+        assert!((plain(parse_value(&f.f_min, "200 hz").unwrap(), &f.f_min) - 200.0).abs() < 0.5);
+        assert!((plain(parse_value(&f.f_min, "350").unwrap(), &f.f_min) - 350.0).abs() < 0.5);
+        assert!((plain(parse_value(&f.mix, "50").unwrap(), &f.mix) - 0.5).abs() < 1e-4);
+        assert!((plain(parse_value(&f.mix, "25%").unwrap(), &f.mix) - 0.25).abs() < 1e-4);
+        assert!(
+            (plain(
+                parse_value(&p.output_gain, "-6 db").unwrap(),
+                &p.output_gain
+            ) - 0.501)
+                .abs()
+                < 0.01
+        );
+        let m = &p.modulation;
+        assert!((plain(parse_value(&m.attack, "12,5ms").unwrap(), &m.attack) - 12.5).abs() < 0.01);
+        assert_eq!(parse_value(&f.kind, "notch"), Some(1.0));
+        assert_eq!(parse_value(&f.kind, "band"), Some(2.0 / 3.0));
+        assert_eq!(parse_value(&f.enabled, "on"), Some(1.0));
+        assert_eq!(parse_value(&f.enabled, "0"), Some(0.0));
+        assert_eq!(parse_value(&f.mix, "abc"), None);
+        assert_eq!(parse_value(&f.mix, ""), None);
+    }
+
+    #[test]
+    fn zoom_steps_map_to_window_size() {
+        assert_eq!(
+            zoom_size(100),
+            (LCD_W as u32 * LCD_SCALE, LCD_H as u32 * LCD_SCALE)
+        );
+        for z in ZOOMS {
+            assert_eq!(current_zoom(zoom_size(z)), z);
+        }
+        // Старый размер 900×560 (до v2) — ближайший шаг 75%.
+        assert_eq!(current_zoom((900, 560)), 75);
+    }
+
+    /// Хост для тестов: записывает присланные редактором значения.
+    #[derive(Default)]
+    struct RecordingHost {
+        sets: Mutex<Vec<(String, f32)>>,
+    }
+
+    impl nih_plug::prelude::GuiContext for RecordingHost {
+        fn plugin_api(&self) -> nih_plug::prelude::PluginApi {
+            nih_plug::prelude::PluginApi::Clap
+        }
+        fn request_resize(&self) -> bool {
+            true
+        }
+        unsafe fn raw_begin_set_parameter(&self, _: nih_plug::prelude::ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, p: nih_plug::prelude::ParamPtr, v: f32) {
+            if let Ok(mut sets) = self.sets.lock() {
+                sets.push((unsafe { p.name() }.to_string(), v));
+            }
+        }
+        unsafe fn raw_end_set_parameter(&self, _: nih_plug::prelude::ParamPtr) {}
+        fn get_state(&self) -> nih_plug::prelude::PluginState {
+            unimplemented!("не нужно в тестах редактора")
+        }
+        fn set_state(&self, _: nih_plug::prelude::PluginState) {}
+    }
+
+    fn test_gui(params: Arc<WsParams>) -> Gui {
+        let tables = LfoTables::from_bank(&crate::curve::CurveBank::default());
+        let (lut_in, _) = triple_buffer::TripleBuffer::new(&tables).split();
+        Gui {
+            lcd: Lcd::default(),
+            state: EditorState {
+                params: params.clone(),
+                lut_in: Arc::new(Mutex::new(lut_in)),
+                scope_rx: Arc::new(Mutex::new(None)),
+                transport: Arc::new(TransportShared::default()),
+                screen: ScopeScreen::default(),
+                selected_band: FILTER_CURVE,
+                drag: None,
+                last_rate: Some(params.rate.value()),
+                last_triggers: 0,
+                flash_until: 0.0,
+                page: 0,
+                zoom_menu: false,
+                editing: None,
+                edit_box: None,
+                notice: None,
+            },
+        }
+    }
+
+    /// Прогон кадров редактора с синтетическим вводом (окно 100%).
+    struct Driver {
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Driver {
+        fn frame(&mut self, gui: &mut Gui, host: &RecordingHost, events: Vec<egui::Event>) {
+            self.time += 0.02;
+            let size = egui::vec2(
+                (LCD_W as u32 * LCD_SCALE) as f32,
+                (LCD_H as u32 * LCD_SCALE) as f32,
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let setter = ParamSetter::new(host);
+            let _ = self.ctx.run(input, |ctx| frame(ctx, &setter, gui));
+        }
+
+        /// Щелчок в LCD-координатах (press и release в разных кадрах).
+        fn click(&mut self, gui: &mut Gui, host: &RecordingHost, x: f32, y: f32) {
+            let pos = pos2(x * LCD_SCALE as f32, y * LCD_SCALE as f32);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(gui, host, vec![egui::Event::PointerMoved(pos)]);
+            self.frame(gui, host, vec![button(true)]);
+            self.frame(gui, host, vec![button(false)]);
+        }
+
+        fn key(&mut self, gui: &mut Gui, host: &RecordingHost, key: egui::Key, shift: bool) {
+            let modifiers = if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            };
+            let ev = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            self.frame(gui, host, vec![ev]);
+        }
+
+        fn text(&mut self, gui: &mut Gui, host: &RecordingHost, t: &str) {
+            self.frame(gui, host, vec![egui::Event::Text(t.to_string())]);
+        }
+    }
+
+    /// Центр поля значения ручки `slot` в строке из `n` слотов.
+    fn value_box(n: i32, slot: i32) -> (f32, f32) {
+        let mut row = Row::default();
+        row.begin(n);
+        let mut cx = 0;
+        for _ in 0..=slot {
+            cx = row.next().0;
+        }
+        (cx as f32, (ROW_TOP + 62) as f32)
+    }
+
+    fn editing_slot(gui: &Gui) -> Option<(usize, i32)> {
+        gui.state.editing.as_ref().map(|e| (e.page, e.slot))
+    }
+
+    #[test]
+    fn typing_a_value_sets_the_parameter() {
+        let params = Arc::new(WsParams::default());
+        let mut gui = test_gui(params.clone());
+        let host = RecordingHost::default();
+        let mut d = Driver {
+            ctx: egui::Context::default(),
+            time: 0.0,
+        };
+        d.frame(&mut gui, &host, vec![]);
+
+        // Страница Filter: 7 слотов, MAX — пятый (индекс 4).
+        let (x, y) = value_box(7, 4);
+        d.click(&mut gui, &host, x, y);
+        assert_eq!(editing_slot(&gui), Some((0, 4)));
+        d.text(&mut gui, &host, "2.5k");
+        assert_eq!(
+            gui.state.editing.as_ref().map(|e| e.text.as_str()),
+            Some("2.5k")
+        );
+        d.key(&mut gui, &host, egui::Key::Enter, false);
+        assert!(gui.state.editing.is_none());
+
+        let sets = host.sets.lock().map(|s| s.clone()).unwrap_or_default();
+        let (name, v) = sets.last().cloned().expect("значение отправлено хосту");
+        assert_eq!(name, "Filter Max");
+        assert!((params.filter.f_max.preview_plain(v) - 2500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn tab_escape_and_bad_input() {
+        let params = Arc::new(WsParams::default());
+        let mut gui = test_gui(params);
+        let host = RecordingHost::default();
+        let mut d = Driver {
+            ctx: egui::Context::default(),
+            time: 0.0,
+        };
+        d.frame(&mut gui, &host, vec![]);
+
+        let (x, y) = value_box(7, 3);
+        d.click(&mut gui, &host, x, y);
+        assert_eq!(editing_slot(&gui), Some((0, 3)));
+        // Tab без правки: значение не отправляется, фокус на следующей ручке.
+        d.key(&mut gui, &host, egui::Key::Tab, false);
+        d.frame(&mut gui, &host, vec![]);
+        assert_eq!(editing_slot(&gui), Some((0, 4)));
+        // Shift+Tab ×2 — назад на переключатель SLOPE (слот 2).
+        d.key(&mut gui, &host, egui::Key::Tab, true);
+        d.frame(&mut gui, &host, vec![]);
+        d.key(&mut gui, &host, egui::Key::Tab, true);
+        d.frame(&mut gui, &host, vec![]);
+        assert_eq!(editing_slot(&gui), Some((0, 2)));
+        // Мусор: ввод остаётся открытым, внизу сообщение.
+        d.text(&mut gui, &host, "zzz");
+        d.key(&mut gui, &host, egui::Key::Enter, false);
+        assert_eq!(editing_slot(&gui), Some((0, 2)));
+        assert!(gui
+            .state
+            .notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.starts_with("BAD VALUE")));
+        d.key(&mut gui, &host, egui::Key::Escape, false);
+        assert!(gui.state.editing.is_none());
+        assert!(host.sets.lock().map(|s| s.is_empty()).unwrap_or(false));
+
+        // Tab с последней ручки уходит на следующую страницу.
+        let (x, y) = value_box(7, 6);
+        d.click(&mut gui, &host, x, y);
+        d.key(&mut gui, &host, egui::Key::Tab, false);
+        d.frame(&mut gui, &host, vec![]);
+        assert_eq!(gui.state.page, 1);
+        assert_eq!(editing_slot(&gui), Some((1, 0)));
+        // Щелчок мимо поля отменяет ввод.
+        d.click(&mut gui, &host, 300.0, 140.0);
+        assert!(gui.state.editing.is_none());
+    }
+
+    /// Enter на переключателе записывает введённое значение и не крутит
+    /// его дальше (egui считает Enter на фокусе щелчком).
+    #[test]
+    fn typing_into_a_switch_does_not_cycle() {
+        let params = Arc::new(WsParams::default());
+        let mut gui = test_gui(params);
+        let host = RecordingHost::default();
+        let mut d = Driver {
+            ctx: egui::Context::default(),
+            time: 0.0,
+        };
+        d.frame(&mut gui, &host, vec![]);
+        // Значение MIN (слот 3), Shift+Tab — переключатель SLOPE (слот 2).
+        let (x, y) = value_box(7, 3);
+        d.click(&mut gui, &host, x, y);
+        d.key(&mut gui, &host, egui::Key::Tab, true);
+        d.frame(&mut gui, &host, vec![]);
+        assert_eq!(editing_slot(&gui), Some((0, 2)));
+        d.text(&mut gui, &host, "12");
+        d.key(&mut gui, &host, egui::Key::Enter, false);
+        assert!(gui.state.editing.is_none());
+        let sets = host.sets.lock().map(|s| s.clone()).unwrap_or_default();
+        assert_eq!(sets.len(), 1, "{sets:?}");
+        assert_eq!(
+            sets.first().map(|(n, v)| (n.as_str(), *v)),
+            Some(("Filter Slope", 0.0))
+        );
+    }
+
+    #[test]
+    fn zoom_menu_opens_and_closes() {
+        let params = Arc::new(WsParams::default());
+        let mut gui = test_gui(params);
+        let host = RecordingHost::default();
+        let mut d = Driver {
+            ctx: egui::Context::default(),
+            time: 0.0,
+        };
+        d.frame(&mut gui, &host, vec![]);
+        d.click(&mut gui, &host, 546.0, 361.0);
+        assert!(gui.state.zoom_menu);
+        // Пункт «150%» — верхний в меню.
+        let top = 353 - ZOOMS.len() as i32 * 16 - 2;
+        d.click(&mut gui, &host, 546.0, (top + 7) as f32);
+        assert!(!gui.state.zoom_menu);
+        d.click(&mut gui, &host, 546.0, 361.0);
+        assert!(gui.state.zoom_menu);
+        d.click(&mut gui, &host, 300.0, 140.0);
+        assert!(!gui.state.zoom_menu);
+    }
+
+    #[test]
     fn plate_matches_size() {
         assert_eq!(PLATE.len(), (PLATE_W * PLATE_H) as usize);
     }
@@ -810,6 +1522,10 @@ mod tests {
                 last_triggers: 0,
                 flash_until: 0.0,
                 page: 0,
+                zoom_menu: false,
+                editing: None,
+                edit_box: None,
+                notice: None,
             },
         };
         // Синтетический сигнал: синус под огибающей кривой Low до текущей фазы.
@@ -848,9 +1564,22 @@ mod tests {
             ("module", 0usize, 0usize),
             ("filter", FILTER_CURVE, 0),
             ("trigger", 0, 2),
+            ("typing", FILTER_CURVE, 0),
         ] {
             gui.state.selected_band = band;
             gui.state.page = page;
+            if name == "typing" {
+                // Ввод «2.5k» в MAX фильтра + открытое меню масштаба.
+                gui.state.editing = Some(Editing {
+                    page: 0,
+                    band: FILTER_CURVE,
+                    slot: 4,
+                    text: "2.5k".to_string(),
+                    fresh: false,
+                    started: true,
+                });
+                gui.state.zoom_menu = true;
+            }
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
                 ..Default::default()

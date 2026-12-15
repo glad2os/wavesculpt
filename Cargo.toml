@@ -10,6 +10,7 @@ readme = "README.md"
 
 [workspace]
 members = ["xtask"]
+exclude = ["vendor/nih_plug_egui"]
 
 [lib]
 crate-type = ["cdylib", "lib"]
@@ -23,6 +24,11 @@ rtrb = "0.3"
 triple_buffer = "8"
 wide = "0.7"
 serde = { version = "1", features = ["derive"] }
+
+# Копия nih_plug_egui (rev de42101) с одним изменением: `EguiState::set_requested_size`
+# открыт, чтобы кнопка масштаба могла менять размер окна. См. vendor/nih_plug_egui/README.md.
+[patch."https://github.com/robbert-vdh/nih-plug.git"]
+nih_plug_egui = { path = "vendor/nih_plug_egui" }
 
 [profile.release]
 lto = "thin"

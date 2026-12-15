@@ -601,7 +601,7 @@ impl Default for TimeShaperParams {
 
 #[derive(Params)]
 pub struct WsParams {
-    #[persist = "editor-state"]
+    #[persist = "editor-state-v2"]
     pub editor_state: Arc<EguiState>,
 
     /// Кривые LFO. Аудио-поток к этому RwLock НЕ обращается — только GUI,

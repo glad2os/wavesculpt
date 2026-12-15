@@ -32,6 +32,13 @@ A multiband LFO shaper for VST3 and CLAP hosts. Draw tempo-synced curves and the
 - **Knobs.** Drag up or down. Hold Shift for fine steps, double-click to reset, or use the mouse wheel for 1 % steps.
 - **Switches.** Click to go to the next value, right-click to go to the previous one.
 - **Pages.** Pages `01`, `02` and `03` show the selected module, the global controls and the trigger settings.
+- **Typing values.** Click the value under a knob and type a number:
+  - Enter applies, Esc cancels;
+  - Tab and Shift+Tab move to the next or previous control and continue onto the next page;
+  - the bottom line shows the parameter's range.
+
+  The input accepts `2.5k` or `2.5 kHz`, `200 Hz`, `-6 dB`, `50` or `50 %` and `12,5 ms`, and on switches a value name such as `notch` or `on`. Some hosts keep keyboard input for themselves; in Live, enable keyboard input for plug-in windows.
+- **Zoom.** The `100%` button in the bottom-right corner opens a 75 / 100 / 125 / 150 % menu. The zoom level is saved with the project. Resizing goes through the host, which may refuse it.
 
 ## Build
 
@@ -62,6 +69,8 @@ The tests cover:
 Debug builds abort if `process()` allocates (`assert_process_allocs`).
 
 ## Source and credits
+
+`vendor/nih_plug_egui` is a copy of nih-plug's egui adapter (ISC) with one public method added for the zoom button. See [its README](vendor/nih_plug_egui/README.md).
 
 The palette, the 6×11 bitmap glyphs (`src/gui/font.rs`) and the chanterelle illustration (`src/gui/plate.raw`) come from [glad2os/comfyui-phosphor-lcd](https://github.com/glad2os/comfyui-phosphor-lcd), released under GPL-3.0. The editor layout follows [Phosphor Kick](https://github.com/glad2os/phosphor-kick).
 
