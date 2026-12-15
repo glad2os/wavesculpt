@@ -1,0 +1,68 @@
+# WaveSculpt
+
+[![CI](https://github.com/glad2os/wavesculpt/actions/workflows/ci.yml/badge.svg)](https://github.com/glad2os/wavesculpt/actions/workflows/ci.yml)
+
+A multiband LFO shaper for VST3 and CLAP hosts. Draw tempo-synced curves and they drive volume, time, filter, drive, bit-crush, pan and stereo width across up to three bands. The editor is a phosphor LCD with a scope of the whole chain's output. The plugin is written in Rust on [nih-plug](https://github.com/robbert-vdh/nih-plug).
+
+![WaveSculpt editor with the Low band curve and the scope](docs/preview.png)
+
+**[Architecture and DSP notes in Russian](docs/ARCHITECTURE.ru.md)** · **[Builds](https://github.com/glad2os/wavesculpt/actions/workflows/ci.yml)**
+
+> No release yet. CI builds the bundles and attaches them to each run as artifacts, kept for 14 days.
+
+## What it does
+
+- **Three bands.** An LR4 crossover (ZDF SVF, phase-compensated) splits the signal into Low, Mid and High. Each band has its own volume curve, depth, mix and bypass. A Full band mode is also available.
+- **Seven shapers on one LFO clock:**
+  - **Time:** a dual-playhead stutter with Hermite interpolation.
+  - **Filter:** LP, HP, BP or notch at 12 or 24 dB.
+  - **Drive:** four curves with half-band oversampling.
+  - **Crush.**
+  - **Pan:** equal-power or Haas.
+  - **Width:** M/S, with an optional mono Low band.
+- **A reorderable rack.** Click a module in the chain row and move it with `<` `>`. The new order crossfades in over 5 + 5 ms. The audio thread does not allocate or lock.
+- **Triggers.** The LFO can follow the host transport, restart on a MIDI note (sample-accurate) or restart on an audio transient from the main input or the sidechain. It can run in one-shot mode. The envelope follower can modulate depth and rate.
+- **Curve editor.** Uses quadratic Bézier segments:
+  - drag a node or handle to move it;
+  - double-click empty space to add a node;
+  - right-click a node to delete it, or a handle to straighten its segment.
+
+## Use the editor
+
+- **Knobs.** Drag up or down. Hold Shift for fine steps, double-click to reset, or use the mouse wheel for 1 % steps.
+- **Switches.** Click to go to the next value, right-click to go to the previous one.
+- **Pages.** Pages `01`, `02` and `03` show the selected module, the global controls and the trigger settings.
+
+## Build
+
+You need Rust stable (1.88 or later) and, on macOS, the Command Line Tools.
+
+```bash
+cargo xtask bundle wavesculpt --release
+```
+
+This writes `target/bundled/wavesculpt.vst3` and `target/bundled/wavesculpt.clap`. On macOS, copy them to `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/CLAP`, then rescan in your DAW. Local builds are ad-hoc signed and not notarized.
+
+## Tests
+
+```bash
+cargo test --release
+cargo test -p wavesculpt --lib render_preview -- --ignored   # renders the editor to target/preview-*.ppm
+```
+
+The tests cover:
+- the crossover sum;
+- the Bézier solver;
+- each shaper;
+- click-free rack reordering;
+- the scope matching the real output;
+- MIDI and transient retrigger;
+- the editor layout.
+
+Debug builds abort if `process()` allocates (`assert_process_allocs`).
+
+## Source and credits
+
+The palette, the 6×11 bitmap glyphs (`src/gui/font.rs`) and the chanterelle illustration (`src/gui/plate.raw`) come from [glad2os/comfyui-phosphor-lcd](https://github.com/glad2os/comfyui-phosphor-lcd), released under GPL-3.0. The editor layout follows [Phosphor Kick](https://github.com/glad2os/phosphor-kick).
+
+WaveSculpt is licensed under GPL-3.0-or-later, see [LICENSE](LICENSE).

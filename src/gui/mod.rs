@@ -1,0 +1,887 @@
+//! GUI в стиле «фосфорного LCD» (как Phosphor Kick; палитра, шрифт и
+//! иллюстрация — из glad2os/comfyui-phosphor-lcd). egui используется только
+//! для ввода и вывода текстуры: весь интерфейс рисуется в логический растр
+//! `lcd::W × lcd::H`, увеличенный в 2 раза без сглаживания.
+//!
+//! Раскладка (LCD-пиксели):
+//! * шапка — название, Rate `< 1/4 >`, режим полос, статус транспорта;
+//! * слева — иллюстрация, метр огибающей и лампа триггера;
+//! * справа — осциллограф выхода цепи с вкладками кривых и редактором;
+//! * строка рэка — порядок модулей, `<` `>` двигают выбранный модуль;
+//! * три страницы ручек: выбранный модуль / Global / Trigger.
+
+mod font;
+mod lcd;
+mod scope_view;
+
+use nih_plug::prelude::*;
+use nih_plug_egui::create_egui_editor;
+use nih_plug_egui::egui::{self, pos2, CursorIcon, Rect, Response, Sense, Ui};
+use rtrb::Consumer;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use crate::curve::{
+    LfoTables, CRUSH_CURVE, DRIVE_CURVE, FILTER_CURVE, NUM_BANDS, PAN_CURVE, TIME_CURVE,
+    WIDTH_CURVE,
+};
+use crate::rack::{load_order, pack_order, swap_slots, ModuleId, DEFAULT_ORDER, NUM_MODULES};
+use crate::scope::{ScopePacket, ScopeScreen, TransportShared};
+use crate::{BandMode, LfoRate, WsParams};
+use lcd::{Lcd, View, DIM, FULL};
+
+pub use lcd::{H as LCD_H, SCALE as LCD_SCALE, W as LCD_W};
+
+/// Иллюстрация 131×123 (лисички, comfyui-phosphor-lcd/docs/lcd_edit_chanterelles.png),
+/// интенсивность 0..255.
+static PLATE: &[u8] = include_bytes!("plate.raw");
+const PLATE_W: i32 = 131;
+const PLATE_H: i32 = 123;
+
+/// Вкладки кривых: (индекс кривой, подпись).
+const CURVE_TABS: [(usize, &str); 9] = [
+    (0, "LOW"),
+    (1, "MID"),
+    (2, "HIGH"),
+    (TIME_CURVE, "TIME"),
+    (FILTER_CURVE, "FILT"),
+    (DRIVE_CURVE, "DRIVE"),
+    (CRUSH_CURVE, "CRUSH"),
+    (PAN_CURVE, "PAN"),
+    (WIDTH_CURVE, "WIDTH"),
+];
+
+pub struct EditorState {
+    pub params: Arc<WsParams>,
+    pub lut_in: Arc<Mutex<triple_buffer::Input<LfoTables>>>,
+    pub scope_rx: Arc<Mutex<Option<Consumer<ScopePacket>>>>,
+    pub transport: Arc<TransportShared>,
+    pub screen: ScopeScreen,
+    pub selected_band: usize,
+    pub drag: Option<scope_view::DragTarget>,
+    pub last_rate: Option<LfoRate>,
+    /// Последнее увиденное значение счётчика триггеров и время вспышки.
+    pub last_triggers: u32,
+    pub flash_until: f64,
+    /// Страница ручек: 0 — модуль, 1 — Global, 2 — Trigger.
+    pub page: usize,
+}
+
+struct Gui {
+    lcd: Lcd,
+    state: EditorState,
+}
+
+pub fn create(
+    params: Arc<WsParams>,
+    lut_in: Arc<Mutex<triple_buffer::Input<LfoTables>>>,
+    scope_rx: Arc<Mutex<Option<Consumer<ScopePacket>>>>,
+    transport: Arc<TransportShared>,
+) -> Option<Box<dyn Editor>> {
+    let egui_state = params.editor_state.clone();
+    let gui = Gui {
+        lcd: Lcd::default(),
+        state: EditorState {
+            params,
+            lut_in,
+            scope_rx,
+            transport,
+            screen: ScopeScreen::default(),
+            selected_band: 0,
+            drag: None,
+            last_rate: None,
+            last_triggers: 0,
+            flash_until: 0.0,
+            page: 0,
+        },
+    };
+    create_egui_editor(
+        egui_state,
+        gui,
+        |ctx, _| {
+            ctx.set_visuals(egui::Visuals::dark());
+        },
+        frame,
+    )
+}
+
+/// Один кадр редактора (вынесен, чтобы его же рендерил тест-превью).
+fn frame(ctx: &egui::Context, setter: &ParamSetter, gui: &mut Gui) {
+    let Gui { lcd, state } = gui;
+    // Неблокирующее чтение пакетов осциллографа.
+    if let Ok(mut guard) = state.scope_rx.try_lock() {
+        if let Some(rx) = guard.as_mut() {
+            state.screen.drain(rx);
+        }
+    }
+    // Смена длины цикла делает старую картинку бессмысленной.
+    let rate = state.params.rate.value();
+    if state.last_rate != Some(rate) {
+        state.screen.clear();
+        state.last_rate = Some(rate);
+    }
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(lcd::PAPER))
+        .show(ctx, |ui| {
+            let view = View::new(ui.max_rect());
+            lcd.clear();
+            let mut p = Panel {
+                ui,
+                view,
+                lcd,
+                setter,
+            };
+            p.draw(state);
+            let painter = p.ui.painter().clone();
+            p.lcd.present(ctx, &painter, view.rect);
+        });
+
+    ctx.request_repaint();
+}
+
+/// Контекст отрисовки одного кадра.
+struct Panel<'a, 'b> {
+    ui: &'a mut Ui,
+    view: View,
+    lcd: &'a mut Lcd,
+    setter: &'a ParamSetter<'b>,
+}
+
+impl Panel<'_, '_> {
+    fn draw(&mut self, state: &mut EditorState) {
+        let now = self.ui.input(|i| i.time);
+        let count = state.transport.triggers.load(Ordering::Relaxed);
+        if count != state.last_triggers {
+            state.last_triggers = count;
+            state.flash_until = now + 0.08;
+        }
+        let flash = now < state.flash_until;
+
+        self.header(state, flash);
+        self.lcd.hline(10, 41, 560, FULL);
+        self.lcd.blit(10, 48, PLATE_W, PLATE_H, PLATE);
+        self.meter(state, flash);
+        self.scope(state);
+        self.chain(state);
+        self.pages(state);
+        self.lcd.hline(10, 350, 560, FULL);
+        self.lcd.text(
+            10,
+            356,
+            "NODE: DRAG / DBL-CLICK ADD / R-CLICK DEL    KNOB: SHIFT FINE / DBL RESET",
+            1,
+            DIM,
+        );
+        self.lcd
+            .text(534, 356, concat!("V", env!("CARGO_PKG_VERSION")), 1, DIM);
+    }
+
+    // ── Ввод ──────────────────────────────────────────────────────────────
+
+    fn area(&mut self, key: &str, x: i32, y: i32, w: i32, h: i32, sense: Sense) -> Response {
+        let rect = self.view.to_screen(x, y, w, h);
+        self.ui
+            .interact(rect, egui::Id::new(("wavesculpt", key)), sense)
+            .on_hover_cursor(CursorIcon::PointingHand)
+    }
+
+    fn click(&mut self, key: &str, x: i32, y: i32, w: i32, h: i32) -> Response {
+        self.area(key, x, y, w, h, Sense::click())
+    }
+
+    /// Шаг дискретного параметра (enum / bool) по кругу.
+    fn step<P: Param>(&self, p: &P, dir: i32) {
+        let n = p.step_count().unwrap_or(1).max(1) as i32;
+        let i = (p.unmodulated_normalized_value() * n as f32).round() as i32;
+        let j = (i + dir).rem_euclid(n + 1);
+        self.setter.begin_set_parameter(p);
+        self.setter.set_parameter_normalized(p, j as f32 / n as f32);
+        self.setter.end_set_parameter(p);
+    }
+
+    fn cycle<P: Param>(&mut self, resp: &Response, p: &P) {
+        if resp.clicked() {
+            self.step(p, 1);
+        } else if resp.secondary_clicked() {
+            self.step(p, -1);
+        }
+    }
+
+    // ── Шапка ─────────────────────────────────────────────────────────────
+
+    fn header(&mut self, state: &mut EditorState, flash: bool) {
+        let params = state.params.clone();
+        self.lcd.text(10, 7, "WAVESCULPT", 2, FULL);
+        let tempo = state.transport.tempo.load();
+        let playing = state.transport.playing.load(Ordering::Relaxed);
+        self.lcd
+            .text(11, 28, &format!("LFO SHAPER / {:.1} BPM", tempo), 1, FULL);
+
+        let r = self.click("rate-prev", 186, 12, 22, 22);
+        if r.clicked() {
+            self.step(&params.rate, -1);
+        }
+        self.lcd.button(186, 12, 22, 22, "<", false);
+        let r = self.click("rate", 211, 12, 120, 22);
+        self.cycle(&r, &params.rate);
+        let text = format!("RATE  {}", params.rate);
+        self.lcd.button(211, 12, 120, 22, &text, false);
+        let r = self.click("rate-next", 334, 12, 22, 22);
+        if r.clicked() {
+            self.step(&params.rate, 1);
+        }
+        self.lcd.button(334, 12, 22, 22, ">", false);
+
+        let r = self.click("mode", 364, 12, 92, 22);
+        self.cycle(&r, &params.mode);
+        let mode = if params.mode.value() == BandMode::Three {
+            "3 BANDS"
+        } else {
+            "FULL BAND"
+        };
+        self.lcd.button(364, 12, 92, 22, mode, false);
+
+        // Статус транспорта; вспышка триггера инвертирует кнопку (как HIT в Kick).
+        let (text, on) = match (flash, playing) {
+            (true, p) => ("*  TRIG  *", !p),
+            (false, true) => ("> PLAY", true),
+            (false, false) => ("FREE RUN", false),
+        };
+        self.lcd.button(464, 12, 106, 22, text, on);
+    }
+
+    fn meter(&mut self, state: &EditorState, flash: bool) {
+        let level = state.transport.envelope.load();
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.lcd.text(10, 179, "ENV", 1, FULL);
+        let value = format!("{:.2}", level);
+        self.lcd
+            .text(141 - 6 * value.len() as i32, 179, &value, 1, FULL);
+        // Сегментный индикатор: 26 сегментов по 4 px.
+        self.lcd.frame(10, 193, 131, 11, FULL);
+        let lit = (level * 26.0).round() as i32;
+        for i in 0..26 {
+            let x = 13 + i * 5;
+            if i < lit {
+                self.lcd.fill(x, 196, 4, 5, FULL);
+            } else {
+                self.lcd.fill(x + 1, 198, 2, 1, DIM);
+            }
+        }
+        self.lcd.button(10, 208, 50, 15, "TRIG", flash);
+        let sync = state.params.modulation.sync.to_string();
+        let sync = sync.split_whitespace().next().unwrap_or("").to_string();
+        self.lcd.text(68, 210, &format!("SYNC {}", sync), 1, FULL);
+    }
+
+    // ── Осциллограф ───────────────────────────────────────────────────────
+
+    fn scope(&mut self, state: &mut EditorState) {
+        self.lcd.frame(151, 47, 420, 176, FULL);
+        let mut x = 152;
+        for (curve, label) in CURVE_TABS {
+            let w = label.len() as i32 * 6 + 10;
+            let r = self.click(label, x, 48, w, 16);
+            if r.clicked() {
+                state.selected_band = curve;
+                state.drag = None;
+                state.page = 0;
+            }
+            let on = state.selected_band == curve;
+            if on {
+                self.lcd.fill(x, 48, w, 16, FULL);
+            } else {
+                self.lcd.frame(x, 48, w, 16, FULL);
+            }
+            let v = if on {
+                0
+            } else if curve_active(&state.params, curve) {
+                FULL
+            } else {
+                DIM
+            };
+            self.lcd.centered(x + w / 2, 50, label, v);
+            x += w + 1;
+        }
+        self.lcd.hline(151, 64, 420, FULL);
+
+        let plot = Rect::from_min_max(pos2(152.0, 65.0), pos2(570.0, 222.0));
+        let resp = self.area("scope", 152, 65, 418, 157, Sense::click_and_drag());
+        let resp = resp.on_hover_cursor(CursorIcon::Crosshair);
+        let pointer = resp
+            .interact_pointer_pos()
+            .or(resp.hover_pos())
+            .map(|p| self.view.to_lcd(p));
+        let readout = scope_view::draw(self.lcd, plot, &resp, pointer, state);
+        let info = match readout {
+            Some((x, y)) => format!("X {:.2}  Y {:.2}", x, y),
+            None => {
+                let ph = state.transport.phase.load();
+                format!(
+                    "PHASE {:.2}",
+                    if ph.is_finite() {
+                        ph.rem_euclid(1.0)
+                    } else {
+                        0.0
+                    }
+                )
+            }
+        };
+        self.lcd
+            .text(568 - 6 * info.len() as i32, 51, &info, 1, FULL);
+    }
+
+    // ── Рэк ───────────────────────────────────────────────────────────────
+
+    fn chain(&mut self, state: &mut EditorState) {
+        let params = state.params.clone();
+        let order = load_order(&params.rack_order);
+        let current = module_of_curve(state.selected_band);
+        self.lcd.text(10, 232, "IN", 1, FULL);
+        for (i, module) in order.iter().enumerate() {
+            let x = 30 + i as i32 * 64;
+            let r = self.click(module.name(), x, 228, 56, 18);
+            if r.clicked() {
+                state.selected_band = curve_of_module(*module, state.selected_band);
+                state.drag = None;
+                state.page = 0;
+            }
+            let on = *module == current;
+            if on {
+                self.lcd.fill(x, 228, 56, 18, FULL);
+            } else {
+                self.lcd.frame(x, 228, 56, 18, FULL);
+            }
+            let v = if on {
+                0
+            } else if module_enabled(&params, *module) {
+                FULL
+            } else {
+                DIM
+            };
+            self.lcd.centered(x + 28, 232, module_label(*module), v);
+            self.lcd.text(x + 57, 232, ">", 1, FULL);
+        }
+        self.lcd.text(418, 232, "OUT", 1, FULL);
+
+        let slot = order.iter().position(|m| *m == current);
+        let r = self.click("chain-prev", 444, 228, 20, 18);
+        if r.clicked() {
+            if let Some(i) = slot.filter(|i| *i > 0) {
+                swap_slots(&params.rack_order, i, i - 1);
+            }
+        }
+        self.lcd.button(444, 228, 20, 18, "<", false);
+        let r = self.click("chain-next", 466, 228, 20, 18);
+        if r.clicked() {
+            if let Some(i) = slot.filter(|i| i + 1 < NUM_MODULES) {
+                swap_slots(&params.rack_order, i, i + 1);
+            }
+        }
+        self.lcd.button(466, 228, 20, 18, ">", false);
+        let r = self.click("chain-reset", 492, 228, 78, 18);
+        if r.clicked() {
+            params
+                .rack_order
+                .store(pack_order(&DEFAULT_ORDER), Ordering::Release);
+        }
+        self.lcd.button(492, 228, 78, 18, "RESET", false);
+    }
+
+    // ── Страницы ручек ────────────────────────────────────────────────────
+
+    fn pages(&mut self, state: &mut EditorState) {
+        let module_name = CURVE_TABS
+            .iter()
+            .find(|(c, _)| *c == state.selected_band)
+            .map_or("MODULE", |(_, l)| *l);
+        let module_name = if module_name == "FILT" {
+            "FILTER"
+        } else {
+            module_name
+        };
+        let tabs = [
+            format!("01  /  {}", module_name),
+            "02  /  GLOBAL".to_string(),
+            "03  /  TRIGGER".to_string(),
+        ];
+        for (j, label) in tabs.iter().enumerate() {
+            let x = 10 + j as i32 * 188;
+            let r = self.click(&format!("page{}", j), x, 253, 184, 18);
+            if r.clicked() {
+                state.page = j;
+            }
+            self.lcd.button(x, 253, 184, 18, label, state.page == j);
+        }
+
+        let p = state.params.clone();
+        let mut row = Row::default();
+        match state.page {
+            1 => {
+                row.begin(7);
+                self.choice(&mut row, &p.rate, "RATE");
+                self.choice(&mut row, &p.mode, "MODE");
+                self.dial(&mut row, &p.xover_low, "LOW X");
+                self.dial(&mut row, &p.xover_high, "HIGH X");
+                self.dial(&mut row, &p.smooth, "SMOOTH");
+                self.dial(&mut row, &p.mix, "MIX");
+                self.dial(&mut row, &p.output_gain, "OUTPUT");
+            }
+            2 => {
+                let m = &p.modulation;
+                row.begin(11);
+                self.choice(&mut row, &m.sync, "SYNC");
+                self.choice(&mut row, &m.one_shot, "1-SHOT");
+                self.choice(&mut row, &m.source, "SOURCE");
+                self.choice(&mut row, &m.detector, "DETECT");
+                self.dial(&mut row, &m.attack, "ATTACK");
+                self.dial(&mut row, &m.release, "RELEASE");
+                self.dial(&mut row, &m.env_gain, "GAIN");
+                self.dial(&mut row, &m.threshold, "THRESH");
+                self.dial(&mut row, &m.hold, "HOLD");
+                self.dial(&mut row, &m.env_to_depth, "E>DEPTH");
+                self.dial(&mut row, &m.env_to_rate, "E>RATE");
+            }
+            _ => match state.selected_band {
+                TIME_CURVE => {
+                    let t = &p.time;
+                    row.begin(4);
+                    self.choice(&mut row, &t.enabled, "TIME");
+                    self.dial(&mut row, &t.range, "RANGE");
+                    self.dial(&mut row, &t.mix, "MIX");
+                    self.dial(&mut row, &t.xfade, "X-FADE");
+                }
+                FILTER_CURVE => {
+                    let f = &p.filter;
+                    row.begin(7);
+                    self.choice(&mut row, &f.enabled, "FILTER");
+                    self.choice(&mut row, &f.kind, "TYPE");
+                    self.choice(&mut row, &f.slope, "SLOPE");
+                    self.dial(&mut row, &f.f_min, "MIN");
+                    self.dial(&mut row, &f.f_max, "MAX");
+                    self.dial(&mut row, &f.resonance, "RESO");
+                    self.dial(&mut row, &f.mix, "MIX");
+                }
+                DRIVE_CURVE => {
+                    let d = &p.drive;
+                    row.begin(6);
+                    self.choice(&mut row, &d.enabled, "DRIVE");
+                    self.choice(&mut row, &d.kind, "TYPE");
+                    self.choice(&mut row, &d.oversampling, "OVERSMPL");
+                    self.dial(&mut row, &d.drive_min, "MIN");
+                    self.dial(&mut row, &d.drive_max, "MAX");
+                    self.dial(&mut row, &d.mix, "MIX");
+                }
+                CRUSH_CURVE => {
+                    let c = &p.crush;
+                    row.begin(5);
+                    self.choice(&mut row, &c.enabled, "CRUSH");
+                    self.dial(&mut row, &c.bits, "BITS");
+                    self.dial(&mut row, &c.rate, "RATE");
+                    self.choice(&mut row, &c.smooth_steps, "LINEAR");
+                    self.dial(&mut row, &c.mix, "MIX");
+                }
+                PAN_CURVE => {
+                    let s = &p.pan;
+                    row.begin(4);
+                    self.choice(&mut row, &s.enabled, "PAN");
+                    self.choice(&mut row, &s.mode, "MODE");
+                    self.dial(&mut row, &s.depth, "DEPTH");
+                    self.dial(&mut row, &s.haas_ms, "HAAS");
+                }
+                WIDTH_CURVE => {
+                    let w = &p.width;
+                    row.begin(5);
+                    self.choice(&mut row, &w.enabled, "WIDTH");
+                    self.choice(&mut row, &w.mod_low, "MOD LOW");
+                    self.choice(&mut row, &w.mod_mid, "MOD MID");
+                    self.choice(&mut row, &w.mod_high, "MOD HIGH");
+                    self.choice(&mut row, &w.low_mono, "LOW MONO");
+                }
+                b => {
+                    if let Some(band) = p.bands.get(b.min(NUM_BANDS - 1)) {
+                        row.begin(3);
+                        self.dial(&mut row, &band.depth, "DEPTH");
+                        self.dial(&mut row, &band.mix, "BAND MIX");
+                        self.choice(&mut row, &band.bypass, "BYPASS");
+                    }
+                }
+            },
+        }
+    }
+
+    /// Точечная ручка как в Phosphor Kick: шкала из точек, дуга значения,
+    /// стрелка, значение снизу (инверсно во время перетаскивания).
+    fn dial<P: Param>(&mut self, row: &mut Row, p: &P, label: &str) {
+        let (cx, w) = row.next();
+        let top = ROW_TOP;
+        let resp = self.area(p.name(), cx - w / 2, top, w, 70, Sense::click_and_drag());
+        let id = resp.id;
+
+        if resp.drag_started() {
+            self.setter.begin_set_parameter(p);
+            let start = p.unmodulated_normalized_value();
+            self.ui.memory_mut(|m| m.data.insert_temp(id, start));
+        }
+        if resp.dragged() {
+            let fine = self.ui.input(|i| i.modifiers.shift);
+            let dy = resp.drag_delta().y / self.view.scale;
+            let acc: f32 = self
+                .ui
+                .memory(|m| m.data.get_temp(id))
+                .unwrap_or(p.unmodulated_normalized_value());
+            let acc = (acc - dy * if fine { 0.0006 } else { 0.006 }).clamp(0.0, 1.0);
+            self.ui.memory_mut(|m| m.data.insert_temp(id, acc));
+            self.setter.set_parameter_normalized(p, acc);
+        }
+        if resp.drag_stopped() {
+            self.setter.end_set_parameter(p);
+        }
+        if resp.double_clicked() {
+            self.setter.begin_set_parameter(p);
+            self.setter
+                .set_parameter_normalized(p, p.default_normalized_value());
+            self.setter.end_set_parameter(p);
+        }
+        if resp.hovered() && !resp.dragged() {
+            let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
+            if scroll != 0.0 {
+                let v = (p.unmodulated_normalized_value() + 0.01 * scroll.signum()).clamp(0.0, 1.0);
+                self.setter.begin_set_parameter(p);
+                self.setter.set_parameter_normalized(p, v);
+                self.setter.end_set_parameter(p);
+            }
+        }
+
+        self.lcd.centered(cx, top, label, FULL);
+        let cy = top + 34;
+        let value = p.modulated_normalized_value();
+        let point = |a: f32, r: f32| {
+            let angle = (a - 0.5) * 4.71;
+            (
+                cx + (r * angle.sin()).round() as i32,
+                cy - (r * angle.cos()).round() as i32,
+            )
+        };
+        for j in 0..=32 {
+            let (x, y) = point(j as f32 / 32.0, 20.0);
+            self.lcd.set(x, y, FULL);
+            if j % 4 == 0 {
+                let (x, y) = point(j as f32 / 32.0, 21.0);
+                self.lcd.set(x, y, FULL);
+            }
+        }
+        for j in 0..=160 {
+            let a = j as f32 / 160.0;
+            let outer = if a <= value { 17 } else { 14 };
+            for r in 14..=outer {
+                let (x, y) = point(a, r as f32);
+                self.lcd.set(x, y, FULL);
+            }
+        }
+        for r in 4..12 {
+            let (x, y) = point(value, r as f32);
+            self.lcd.fill(x - 1, y - 1, 2, 2, FULL);
+        }
+        self.lcd.fill(cx - 1, cy - 1, 3, 3, FULL);
+
+        let text = fit(&p.normalized_value_to_string(value, true), (w - 4) / 6);
+        let active = resp.dragged() || resp.hovered();
+        if active {
+            self.lcd.fill(cx - w / 2 + 2, top + 55, w - 4, 14, FULL);
+        }
+        self.lcd
+            .centered(cx, top + 57, &text, if active { 0 } else { FULL });
+    }
+
+    /// Дискретный параметр (enum / bool): кнопка, щелчок — следующее значение,
+    /// правый щелчок — предыдущее. Bool «включено» — залитая кнопка.
+    fn choice<P: Param>(&mut self, row: &mut Row, p: &P, label: &str) {
+        let (cx, w) = row.next();
+        let top = ROW_TOP;
+        let bw = w - 4;
+        let resp = self.click(p.name(), cx - bw / 2, top + 22, bw, 22);
+        self.cycle(&resp, p);
+        self.lcd.centered(cx, top, label, FULL);
+        let norm = p.modulated_normalized_value();
+        let is_bool = p.step_count() == Some(1)
+            && p.normalized_value_to_string(1.0, false)
+                .eq_ignore_ascii_case("on");
+        let text = fit(&p.normalized_value_to_string(norm, true), (bw - 2) / 6);
+        self.lcd
+            .button(cx - bw / 2, top + 22, bw, 22, &text, is_bool && norm > 0.5);
+        // Индикатор позиции: по точке на значение.
+        let n = p.step_count().unwrap_or(1) as i32;
+        let i = (norm * n as f32).round() as i32;
+        let x0 = cx - n * 2;
+        for k in 0..=n {
+            if k == i {
+                self.lcd.fill(x0 + k * 4 - 1, top + 50, 3, 3, FULL);
+            } else {
+                self.lcd.set(x0 + k * 4, top + 51, DIM);
+            }
+        }
+    }
+}
+
+const ROW_TOP: i32 = 277;
+
+/// Равномерная раскладка слотов ручек по ширине 560 px, по центру.
+#[derive(Default)]
+struct Row {
+    n: i32,
+    i: i32,
+    w: i32,
+    x0: i32,
+}
+
+impl Row {
+    fn begin(&mut self, n: i32) {
+        self.n = n.max(1);
+        self.i = 0;
+        self.w = (560 / self.n).min(64);
+        self.x0 = 290 - self.w * self.n / 2;
+    }
+    fn next(&mut self) -> (i32, i32) {
+        let cx = self.x0 + self.i * self.w + self.w / 2;
+        self.i += 1;
+        (cx, self.w)
+    }
+}
+
+/// Подгоняет текст значения под `max` символов: сначала без пробелов перед
+/// единицами, затем первое слово, затем обрезка.
+fn fit(s: &str, max: i32) -> String {
+    let max = max.max(1) as usize;
+    let s = lcd::sanitize(s);
+    if s.chars().count() <= max {
+        return s;
+    }
+    let compact = s.replace(' ', "");
+    if compact.chars().count() <= max {
+        return compact;
+    }
+    if s == "SIDECHAIN" {
+        return "SC IN".to_string();
+    }
+    let first = s.split_whitespace().next().unwrap_or("");
+    first.chars().take(max).collect()
+}
+
+fn module_label(m: ModuleId) -> &'static str {
+    match m {
+        ModuleId::Time => "TIME",
+        ModuleId::Drive => "DRIVE",
+        ModuleId::Crush => "CRUSH",
+        ModuleId::Filter => "FILTER",
+        ModuleId::Stereo => "PAN",
+        ModuleId::Volume => "VOL+WID",
+    }
+}
+
+fn module_of_curve(curve: usize) -> ModuleId {
+    match curve {
+        TIME_CURVE => ModuleId::Time,
+        FILTER_CURVE => ModuleId::Filter,
+        DRIVE_CURVE => ModuleId::Drive,
+        CRUSH_CURVE => ModuleId::Crush,
+        PAN_CURVE => ModuleId::Stereo,
+        _ => ModuleId::Volume,
+    }
+}
+
+fn curve_of_module(m: ModuleId, current: usize) -> usize {
+    match m {
+        ModuleId::Time => TIME_CURVE,
+        ModuleId::Filter => FILTER_CURVE,
+        ModuleId::Drive => DRIVE_CURVE,
+        ModuleId::Crush => CRUSH_CURVE,
+        ModuleId::Stereo => PAN_CURVE,
+        ModuleId::Volume if current < NUM_BANDS || current == WIDTH_CURVE => current,
+        ModuleId::Volume => 0,
+    }
+}
+
+fn module_enabled(p: &WsParams, m: ModuleId) -> bool {
+    match m {
+        ModuleId::Time => p.time.enabled.value(),
+        ModuleId::Filter => p.filter.enabled.value(),
+        ModuleId::Drive => p.drive.enabled.value(),
+        ModuleId::Crush => p.crush.enabled.value(),
+        ModuleId::Stereo => p.pan.enabled.value(),
+        ModuleId::Volume => true,
+    }
+}
+
+/// Неактивные кривые (модуль выключен, полоса вне режима или в Bypass)
+/// подписываются тусклее.
+fn curve_active(p: &WsParams, curve: usize) -> bool {
+    match curve {
+        WIDTH_CURVE => p.width.enabled.value(),
+        c if c < NUM_BANDS => {
+            let in_mode = c == 0 || p.mode.value() == BandMode::Three;
+            in_mode && p.bands.get(c).is_some_and(|b| !b.bypass.value())
+        }
+        c => module_enabled(p, module_of_curve(c)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_shortens_values() {
+        assert_eq!(fit("100 %", 7), "100 %");
+        assert_eq!(fit("12.0 kHz", 7), "12.0KHZ");
+        assert_eq!(fit("Audio Trigger", 7), "AUDIO");
+        assert_eq!(fit("Sidechain", 7), "SC IN");
+    }
+
+    #[test]
+    fn plate_matches_size() {
+        assert_eq!(PLATE.len(), (PLATE_W * PLATE_H) as usize);
+    }
+
+    #[test]
+    fn rows_fit_screen() {
+        for n in 1..=11 {
+            let mut r = Row::default();
+            r.begin(n);
+            let (first, w) = r.next();
+            for _ in 1..n {
+                r.next();
+            }
+            let last = r.x0 + (n - 1) * r.w + r.w / 2;
+            assert!(first - w / 2 >= 10 && last + w / 2 <= 570, "n={n}");
+        }
+    }
+
+    /// Рендер превью редактора (как Inspect в Phosphor Kick):
+    /// `cargo test -p wavesculpt --lib render_preview -- --ignored`
+    /// пишет `target/preview-*.ppm` (2×, со сканлайнами).
+    #[test]
+    #[ignore]
+    fn render_preview() {
+        use crate::curve::CurveBank;
+        use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
+
+        struct NoHost;
+        impl GuiContext for NoHost {
+            fn plugin_api(&self) -> PluginApi {
+                PluginApi::Clap
+            }
+            fn request_resize(&self) -> bool {
+                false
+            }
+            unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
+            unsafe fn raw_set_parameter_normalized(&self, _: ParamPtr, _: f32) {}
+            unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
+            fn get_state(&self) -> PluginState {
+                unimplemented!("не нужно для превью")
+            }
+            fn set_state(&self, _: PluginState) {}
+        }
+
+        let params = Arc::new(WsParams::default());
+        let tables = LfoTables::from_bank(&CurveBank::default());
+        let (lut_in, _lut_out) = triple_buffer::TripleBuffer::new(&tables).split();
+        let transport = Arc::new(TransportShared::default());
+        transport.tempo.store(128.0);
+        transport.phase.store(0.62);
+        transport.envelope.store(0.58);
+        transport.playing.store(true, Ordering::Relaxed);
+        let mut gui = Gui {
+            lcd: Lcd::default(),
+            state: EditorState {
+                params: params.clone(),
+                lut_in: Arc::new(Mutex::new(lut_in)),
+                scope_rx: Arc::new(Mutex::new(None)),
+                transport,
+                screen: ScopeScreen::default(),
+                selected_band: 0,
+                drag: None,
+                last_rate: Some(params.rate.value()),
+                last_triggers: 0,
+                flash_until: 0.0,
+                page: 0,
+            },
+        };
+        // Синтетический сигнал: синус под огибающей кривой Low до текущей фазы.
+        let bins = crate::scope::SCOPE_BINS;
+        let curve = params.curves.read().ok().and_then(|b| b.curve(0).cloned());
+        for (i, bin) in gui
+            .state
+            .screen
+            .bins
+            .iter_mut()
+            .enumerate()
+            .take(bins * 62 / 100)
+        {
+            let ph = i as f32 / bins as f32;
+            let g = curve.as_ref().map_or(1.0, |c| c.eval(ph));
+            let a = 0.55 + 0.25 * (ph * 37.0).sin().abs();
+            *bin = Some(ScopePacket {
+                phase: ph,
+                dry_min: -a,
+                dry_max: a,
+                wet_min: -a * g,
+                wet_max: a * g,
+                env: [g; NUM_BANDS],
+                aux: [f32::NAN; crate::scope::NUM_AUX],
+            });
+        }
+
+        let host = NoHost;
+        let setter = ParamSetter::new(&host);
+        let ctx = egui::Context::default();
+        let size = egui::vec2(
+            (LCD_W as u32 * LCD_SCALE) as f32,
+            (LCD_H as u32 * LCD_SCALE) as f32,
+        );
+        for (name, band, page) in [
+            ("module", 0usize, 0usize),
+            ("filter", FILTER_CURVE, 0),
+            ("trigger", 0, 2),
+        ] {
+            gui.state.selected_band = band;
+            gui.state.page = page;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| frame(ctx, &setter, &mut gui));
+            let img = gui.lcd.image();
+            let (w, h) = (img.size[0], img.size[1]);
+            let mut out = format!("P6\n{} {}\n255\n", w * 2, h * 2).into_bytes();
+            for y in 0..h {
+                for half in 0..2 {
+                    for x in 0..w {
+                        let c = img.pixels[y * w + x];
+                        let k = if half == 1 { 222u16 } else { 255 };
+                        for ch in [c.r(), c.g(), c.b()] {
+                            let v = (ch as u16 * k / 255) as u8;
+                            out.extend_from_slice(&[v, v]);
+                        }
+                    }
+                }
+            }
+            // Каждый пиксель по X продублирован внутри цикла каналов —
+            // переставляем в RGBRGB.
+            let header_len = format!("P6\n{} {}\n255\n", w * 2, h * 2).len();
+            let mut fixed = out[..header_len].to_vec();
+            for px in out[header_len..].chunks(6) {
+                if let [r, _, g, _, b, _] = px {
+                    fixed.extend_from_slice(&[*r, *g, *b, *r, *g, *b]);
+                }
+            }
+            let path = format!("{}/target/preview-{}.ppm", env!("CARGO_MANIFEST_DIR"), name);
+            std::fs::write(&path, fixed).expect("write preview");
+        }
+    }
+}

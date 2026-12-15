@@ -1,0 +1,68 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust DSP and editor
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install X11 and OpenGL headers for baseview / egui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgl-dev libjack-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked --release
+
+  bundle:
+    name: VST3 and CLAP on macOS
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Apple Silicon toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - name: Build the bundles
+        run: cargo xtask bundle wavesculpt --release
+      - name: Check signatures and packaging
+        run: |
+          codesign --verify --strict --deep target/bundled/wavesculpt.vst3
+          codesign --verify --strict --deep target/bundled/wavesculpt.clap
+          mkdir -p dist
+          ditto -c -k --keepParent target/bundled/wavesculpt.vst3 dist/WaveSculpt-VST3-arm64.zip
+          ditto -c -k --keepParent target/bundled/wavesculpt.clap dist/WaveSculpt-CLAP-arm64.zip
+          unzip -t dist/WaveSculpt-VST3-arm64.zip
+          unzip -t dist/WaveSculpt-CLAP-arm64.zip
+      - name: Render the editor preview
+        run: |
+          cargo test --locked --release -p wavesculpt --lib render_preview -- --ignored
+          sips -s format png target/preview-module.ppm --out dist/preview.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WaveSculpt-macOS-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

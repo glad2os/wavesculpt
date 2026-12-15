@@ -1,0 +1,35 @@
+[package]
+name = "wavesculpt"
+version = "0.1.0"
+edition = "2021"
+description = "Multiband LFO volume shaper with a tempo-synced sample-accurate scope"
+license = "GPL-3.0-or-later"
+authors = ["glad2os"]
+repository = "https://github.com/glad2os/wavesculpt"
+readme = "README.md"
+
+[workspace]
+members = ["xtask"]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+# Плагин-фреймворк (VST3 + CLAP). assert_process_allocs: в debug-сборке любой
+# malloc внутри process() приводит к abort — механическая проверка Zero-Allocation.
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+rtrb = "0.3"
+triple_buffer = "8"
+wide = "0.7"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"
