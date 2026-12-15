@@ -22,7 +22,7 @@ wavesculpt/
 ├── .github/workflows/
 │   ├── ci.yml              # тесты, clippy, MSRV, бандлы, проверка аллокаций (debug), pluginval, clap-validator
 │   └── release.yml         # по тегу v*: весь CI на теге, бандлы, SHA256SUMS.txt, публикация релиза
-├── xtask/                  # nice-plug-xtask: сборка бандлов
+├── xtask/                  # nice-plug-xtask: сборка бандлов; на macOS ставит в Info.plist версию из Cargo.toml (у xtask там 1.0.0) и переподписывает бандл
 ├── docs/                   # эта заметка, preview.png
 └── src/
     ├── lib.rs              # Params, Plugin, ClapPlugin, Vst3Plugin, транспорт, цикл суб-блоков
