@@ -6,9 +6,20 @@ A multiband LFO shaper for VST3 and CLAP hosts. Draw tempo-synced curves and the
 
 ![WaveSculpt editor with the Low band curve and the scope](docs/preview.png)
 
-**[Architecture and DSP notes in Russian](docs/ARCHITECTURE.ru.md)** · **[Builds](https://github.com/glad2os/wavesculpt/actions/workflows/ci.yml)**
+**[Download the latest release](https://github.com/glad2os/wavesculpt/releases/latest)** · **[Architecture and DSP notes in Russian](docs/ARCHITECTURE.ru.md)** · **[CI builds](https://github.com/glad2os/wavesculpt/actions/workflows/ci.yml)**
 
-> No release yet. CI builds the bundles and attaches them to each run as artifacts, kept for 14 days.
+## Install
+
+Releases ship VST3 and CLAP for Apple Silicon Macs running macOS 11 or later.
+
+1. Unzip the download. Copy `wavesculpt.vst3` to `~/Library/Audio/Plug-Ins/VST3/` and `wavesculpt.clap` to `~/Library/Audio/Plug-Ins/CLAP/`.
+2. Restart your DAW and rescan plug-ins. WaveSculpt is an audio effect; put it on an audio track or bus.
+
+The builds are ad-hoc signed and not notarized, so macOS may block the downloaded plug-in. To allow it, remove the quarantine flag or [build from source](#build):
+
+```bash
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/wavesculpt.vst3 ~/Library/Audio/Plug-Ins/CLAP/wavesculpt.clap
+```
 
 ## What it does
 
