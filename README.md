@@ -232,7 +232,7 @@ The first page changes with the selected curve.
 
 ## Build
 
-You need Rust stable (1.88 or later) and, on macOS, the Command Line Tools.
+You need Rust 1.95 or later and, on macOS, the Command Line Tools.
 
 ```bash
 cargo xtask bundle wavesculpt --release
