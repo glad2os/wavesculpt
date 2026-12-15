@@ -177,7 +177,7 @@ pub struct Rack {
 }
 
 impl Rack {
-    /// Только из `initialize()`: кольцевые буферы Time/Pan (МиБ) выделяются здесь.
+    /// Только из `activate()`: кольцевые буферы Time/Pan (МиБ) выделяются здесь.
     pub fn new(sample_rate: f32) -> Self {
         let mut r = Self::placeholder(sample_rate);
         r.time = Some(Box::new(TimeShaper::new(sample_rate.max(1.0))));
@@ -185,7 +185,7 @@ impl Rack {
         r
     }
 
-    /// Лёгкая заглушка до `initialize()`: без кольцевых буферов.
+    /// Лёгкая заглушка до `activate()`: без кольцевых буферов.
     pub fn placeholder(sample_rate: f32) -> Self {
         let sr = sample_rate.max(1.0);
         Self {

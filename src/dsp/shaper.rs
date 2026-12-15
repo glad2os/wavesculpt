@@ -13,12 +13,12 @@
 //! ```
 //!
 //! Все массивы — `[f32; 64]` внутри структуры: выделяются один раз в
-//! `initialize()`, суммарно ≈ 7 КБ, то есть весь рабочий набор живёт в L1.
+//! `activate()`, суммарно ≈ 7 КБ, то есть весь рабочий набор живёт в L1.
 //! SIMD-ядра всегда обрабатывают блок целиком (16 × f32x4): хвост после
 //! `len` содержит конечные «старые» значения и просто не используется —
 //! это убирает ветвления и скалярный остаток.
 
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+use nice_plug::prelude::{Smoother, SmoothingStyle};
 use wide::f32x4;
 
 use super::crossover::Lr4Crossover3;
@@ -191,7 +191,7 @@ impl Default for VolumeShaper {
 }
 
 impl VolumeShaper {
-    /// Вызывается из `initialize()`.
+    /// Вызывается из `activate()`.
     pub fn new(sample_rate: f32) -> Self {
         let mut xover = Lr4Crossover3::new();
         xover.set_sample_rate(sample_rate);

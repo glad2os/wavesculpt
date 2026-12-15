@@ -28,7 +28,7 @@
 //!
 //! Смена режима (Equal Power ↔ Haas) — кроссфейд длиной в один суб-блок.
 
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+use nice_plug::prelude::{Smoother, SmoothingStyle};
 use wide::f32x4;
 
 use super::ctrl::{fill_block, CtrlEnvelope};

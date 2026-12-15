@@ -7,28 +7,26 @@
 //!   атомики транспорта. Ни аллокаций, ни мьютексов, ни паник.
 //! * **GUI thread** — редактирует кривые, «запекает» LUT в
 //!   `triple_buffer::Input`, вычитывает `rtrb::Consumer`.
-//! * **Host / main thread** (`initialize`, (де)сериализация) — выделяет буферы,
+//! * **Host / main thread** (`activate`, (де)сериализация) — выделяет буферы,
 //!   пересоздаёт каналы, восстанавливает LUT из сохранённого состояния.
 
-// Макрос vst3_com::vtable внутри nih_export_vst3! оставляет `;` в позиции
-// выражения (код зависимости, не наш).
-#![allow(semicolon_in_expressions_from_non_local_macros)]
-
-use nih_plug::prelude::*;
-use nih_plug_egui::EguiState;
+use nice_plug::prelude::*;
+use nice_plug_egui::{EguiEditor, EguiEditorState, RepaintNotifier};
 use rtrb::{Consumer, Producer};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 pub mod clock;
 pub mod curve;
+mod curve_store;
 pub mod dsp;
 mod gui;
 pub mod rack;
 pub mod scope;
 
 use clock::{PhaseClock, SyncMode, RETRIGGER_DECLICK_MS};
-use curve::{CurveBank, LfoTables, NUM_BANDS};
+use curve::{LfoTables, NUM_BANDS};
+use curve_store::CurveStore;
 use dsp::crush::{CrushParams, BITS_MAX, BITS_MIN, RATE_MIN_HZ};
 use dsp::denormal::DenormalGuard;
 use dsp::drive::{DriveAlgo, DriveParams, Oversampling, DRIVE_MAX_DB};
@@ -631,13 +629,14 @@ fn v2s_hz_then_khz(digits: usize) -> Arc<dyn Fn(f32) -> String + Send + Sync> {
 
 #[derive(Params)]
 pub struct WsParams {
-    #[persist = "editor-state-v2"]
-    pub editor_state: Arc<EguiState>,
+    /// Масштаб окна, % (75/100/125/150).
+    #[persist = "editor-zoom"]
+    pub editor_zoom: Arc<AtomicU32>,
 
     /// Кривые LFO. Аудио-поток к этому RwLock НЕ обращается — только GUI,
-    /// (де)сериализация и `initialize()`.
+    /// (де)сериализация и `activate()`.
     #[persist = "curves"]
-    pub curves: Arc<RwLock<CurveBank>>,
+    pub curves: CurveStore,
 
     /// Порядок модулей рэка, упакованный в u32 (см. `rack::pack_order`).
     /// GUI пишет, аудио-поток читает атомарно — без блокировок и аллокаций.
@@ -688,11 +687,8 @@ pub struct WsParams {
 impl Default for WsParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(
-                gui::LCD_W as u32 * gui::LCD_SCALE,
-                gui::LCD_H as u32 * gui::LCD_SCALE,
-            ),
-            curves: Arc::new(RwLock::new(CurveBank::default())),
+            editor_zoom: Arc::new(AtomicU32::new(100)),
+            curves: CurveStore::default(),
             rack_order: Arc::new(AtomicU32::new(0)),
             rate: EnumParam::new("Rate", LfoRate::Quarter),
             mode: EnumParam::new("Mode", BandMode::Three),
@@ -772,9 +768,7 @@ pub struct WaveSculpt {
 
     /// Аудио-сторона тройного буфера LUT: `read()` = атомарная подмена индекса.
     lut_out: triple_buffer::Output<LfoTables>,
-    /// Писательская сторона: GUI + `initialize()` (не real-time).
-    lut_in: Arc<Mutex<triple_buffer::Input<LfoTables>>>,
-
+    // Писательская сторона — в `params.curves` (GUI, загрузка состояния, activate()).
     scope_tx: Option<Producer<ScopePacket>>,
     scope_rx: Arc<Mutex<Option<Consumer<ScopePacket>>>>,
     transport_shared: Arc<TransportShared>,
@@ -786,22 +780,21 @@ pub struct WaveSculpt {
 
     mix_buf: [f32; SUB_BLOCK],
     out_buf: [f32; SUB_BLOCK],
+
+    /// Окно редактора (размер, открыто ли) и будильник перерисовки.
+    window: Arc<EguiEditorState>,
+    repaint: RepaintNotifier,
 }
 
 impl Default for WaveSculpt {
     fn default() -> Self {
         let params = Arc::new(WsParams::default());
-        let tables = match params.curves.read() {
-            Ok(bank) => LfoTables::from_bank(&bank),
-            Err(_) => LfoTables::from_bank(&CurveBank::default()),
-        };
-        let (lut_in, lut_out) = triple_buffer::TripleBuffer::new(&tables).split();
+        let lut_out = params.curves.connect();
         Self {
             params,
             sample_rate: 48_000.0,
             rack: Rack::placeholder(48_000.0),
             lut_out,
-            lut_in: Arc::new(Mutex::new(lut_in)),
             scope_tx: None,
             scope_rx: Arc::new(Mutex::new(None)),
             transport_shared: Arc::new(TransportShared::default()),
@@ -810,6 +803,8 @@ impl Default for WaveSculpt {
             detector: TransientDetector::new(48_000.0),
             mix_buf: [1.0; SUB_BLOCK],
             out_buf: [1.0; SUB_BLOCK],
+            window: gui::window_state(),
+            repaint: RepaintNotifier::new(),
         }
     }
 }
@@ -827,7 +822,7 @@ impl WaveSculpt {
         }
     }
 
-    /// Текущие (несглаженные) значения параметров полос — для `initialize()`.
+    /// Текущие (несглаженные) значения параметров полос — для `activate()`.
     fn band_controls_now(&self) -> [BandControl; NUM_BANDS] {
         std::array::from_fn(|b| {
             let bp = &self.params.bands[b];
@@ -875,6 +870,7 @@ impl Plugin for WaveSculpt {
 
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
+    type Editor = EguiEditor<gui::Gui>;
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -882,22 +878,23 @@ impl Plugin for WaveSculpt {
         self.params.clone()
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
         gui::create(
             self.params.clone(),
-            self.lut_in.clone(),
             self.scope_rx.clone(),
             self.transport_shared.clone(),
+            self.window.clone(),
+            self.repaint.clone(),
         )
     }
 
-    /// Все аллокации — здесь. Хост вызывает initialize() и после загрузки
+    /// Все аллокации — здесь. Хост вызывает activate() и после загрузки
     /// состояния, поэтому тут же LUT пересобирается из сохранённых кривых.
-    fn initialize(
+    fn activate(
         &mut self,
         _layout: &AudioIOLayout,
         config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        _context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.sample_rate = config.sample_rate;
         // Ring buffer TimeShaper (32 с, 2^n, выровнен под кэш-линию) и буфер
@@ -942,11 +939,7 @@ impl Plugin for WaveSculpt {
             *slot = Some(rx);
         }
 
-        if let (Ok(mut bank), Ok(mut input)) = (self.params.curves.write(), self.lut_in.lock()) {
-            bank.normalize();
-            input.input_buffer_mut().bake_from(&bank);
-            input.publish();
-        }
+        self.params.curves.republish();
         true
     }
 
@@ -1321,8 +1314,8 @@ impl Vst3Plugin for WaveSculpt {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Dynamics];
 }
 
-nih_export_clap!(WaveSculpt);
-nih_export_vst3!(WaveSculpt);
+nice_export_clap!(WaveSculpt);
+nice_export_vst3!(WaveSculpt);
 
 #[cfg(test)]
 mod tests {

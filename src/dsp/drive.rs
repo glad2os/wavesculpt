@@ -15,7 +15,7 @@
 //!   комбинация — отдельная мономорфизированная функция, внутренний цикл
 //!   ветвлений не содержит.
 
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+use nice_plug::prelude::{Smoother, SmoothingStyle};
 use wide::f32x4;
 
 use super::ctrl::{fill_block, lerp_ctrl, CtrlEnvelope, CtrlPoints, CTRL_POINTS};

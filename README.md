@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/glad2os/wavesculpt/actions/workflows/ci.yml/badge.svg)](https://github.com/glad2os/wavesculpt/actions/workflows/ci.yml)
 
-A multiband LFO shaper for VST3 and CLAP hosts. Draw tempo-synced curves and they drive volume, time, filter, drive, bit-crush, pan and stereo width across up to three bands. The editor is a phosphor LCD with a scope of the whole chain's output. The plugin is written in Rust on [nih-plug](https://github.com/robbert-vdh/nih-plug).
+A multiband LFO shaper for VST3 and CLAP hosts. Draw tempo-synced curves and they drive volume, time, filter, drive, bit-crush, pan and stereo width across up to three bands. The editor is a phosphor LCD with a scope of the whole chain's output. The plugin is written in Rust on [nice-plug](https://codeberg.org/RustAudio/nice-plug).
 
 ![WaveSculpt editor with the Low band curve and the scope](docs/preview.png)
 
@@ -68,15 +68,11 @@ The tests cover:
 
 Debug builds abort if `process()` allocates (`assert_process_allocs`).
 
-CI also runs [pluginval](https://github.com/Tracktion/pluginval) at strictness 10 on the VST3 and [clap-validator](https://github.com/free-audio/clap-validator) on the CLAP bundle. Four clap-validator state tests are excluded. They fail inside nih-plug itself, not in WaveSculpt:
-- loading random bytes as a state aborts on a huge allocation;
-- the host gets no parameter rescan request after a state load.
-
-See `.github/workflows/ci.yml` for details.
+CI also runs [pluginval](https://github.com/Tracktion/pluginval) at strictness 10 on the VST3 and [clap-validator](https://github.com/free-audio/clap-validator) on the CLAP bundle, with no tests excluded.
 
 ## Source and credits
 
-`vendor/nih_plug_egui` is a copy of nih-plug's egui adapter (ISC) with one public method added for the zoom button. See [its README](vendor/nih_plug_egui/README.md).
+Built on [nice-plug](https://codeberg.org/RustAudio/nice-plug) (ISC), the maintained fork of nih-plug, and its egui adapter.
 
 The palette, the 6×11 bitmap glyphs (`src/gui/font.rs`) and the chanterelle illustration (`src/gui/plate.raw`) come from [glad2os/comfyui-phosphor-lcd](https://github.com/glad2os/comfyui-phosphor-lcd), released under GPL-3.0. The editor layout follows [Phosphor Kick](https://github.com/glad2os/phosphor-kick).
 

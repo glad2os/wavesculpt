@@ -11,7 +11,7 @@
 //!
 //! Аудио-поток: только арифметика над заранее выделенными структурами.
 
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+use nice_plug::prelude::{Smoother, SmoothingStyle};
 
 use super::ring::{StereoRing, MIN_OFFSET};
 use crate::curve::LfoTables;

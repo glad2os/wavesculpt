@@ -20,7 +20,7 @@
 //! подавляются по sinc² вместо sinc, ультразвуковой «шорох» заметно тише.
 //! Ценой — задержка на одну ступеньку.
 
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+use nice_plug::prelude::{Smoother, SmoothingStyle};
 
 use super::ctrl::{fill_block, lerp_ctrl, CtrlEnvelope, CtrlPoints, CTRL_POINTS};
 use super::shaper::{Block, SUB_BLOCK};

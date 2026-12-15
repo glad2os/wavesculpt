@@ -6,7 +6,7 @@
 //!
 //! Всё здесь работает только в GUI-потоке.
 
-use nih_plug_egui::egui::{self, pos2, Color32, ColorImage, Rect, TextureHandle, TextureOptions};
+use egui::{self, pos2, Color32, ColorImage, Rect, TextureHandle, TextureOptions};
 
 use super::font::{FONT6, GLYPH_H, GLYPH_W};
 
@@ -49,7 +49,7 @@ impl Default for Lcd {
             px: vec![0; n],
             glow: vec![0; n],
             lut,
-            image: ColorImage::new([W as usize, H as usize], PAPER),
+            image: ColorImage::filled([W as usize, H as usize], PAPER),
             texture: None,
         }
     }
@@ -237,7 +237,7 @@ impl Lcd {
 
 impl Lcd {
     /// Забыть текстуру: она принадлежит egui-контексту окна, а при повторном
-    /// открытии редактора nih_plug_egui создаёт новый контекст. Без этого
+    /// открытии редактора nice_plug_egui создаёт новый контекст. Без этого
     /// кадры уходят в текстуру закрытого окна, и новое окно остаётся пустым.
     pub fn forget_texture(&mut self) {
         self.texture = None;

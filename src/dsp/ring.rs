@@ -35,7 +35,7 @@ pub struct StereoRing {
 }
 
 impl StereoRing {
-    /// Только из `initialize()`: здесь единственная аллокация.
+    /// Только из `activate()`: здесь единственная аллокация.
     pub fn with_min_frames(min_frames: usize) -> Self {
         let frames = (min_frames.max(64) as u64).next_power_of_two();
         let lines =

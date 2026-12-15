@@ -79,12 +79,8 @@ jobs:
           # Повторное открытие редактора не должно терять текстуру LCD.
           ! grep -q 'Failed to find texture' target/pluginval.log
 
-          # CLAP. Исключены тесты, которые падают в коде nih-plug (de42101),
-          # а не в WaveSculpt: ext_state_load выделяет память по длине из
-          # потока без проверки (случайные байты → abort) и не просит хост
-          # пересканировать параметры после загрузки состояния.
+          # CLAP: все тесты, включая загрузку случайного и сохранённого состояния.
           target/tools/clapval/clap-validator validate \
-            -x 'state-invalid-random|state-reproducibility-.*' \
             target/bundled/wavesculpt.clap
       - name: Render the editor preview
         run: |

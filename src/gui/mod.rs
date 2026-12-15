@@ -14,16 +14,18 @@ mod font;
 mod lcd;
 mod scope_view;
 
-use nih_plug::prelude::*;
-use nih_plug_egui::create_egui_editor;
-use nih_plug_egui::egui::{self, pos2, CursorIcon, Rect, Response, Sense, Ui};
+use egui::{self, pos2, CursorIcon, Rect, Response, Sense, Ui};
+use nice_plug::context::gui::GuiContext;
+use nice_plug::prelude::*;
+use nice_plug_egui::{
+    create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
+};
 use rtrb::Consumer;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use crate::curve::{
-    LfoTables, CRUSH_CURVE, DRIVE_CURVE, FILTER_CURVE, NUM_BANDS, PAN_CURVE, TIME_CURVE,
-    WIDTH_CURVE,
+    CRUSH_CURVE, DRIVE_CURVE, FILTER_CURVE, NUM_BANDS, PAN_CURVE, TIME_CURVE, WIDTH_CURVE,
 };
 use crate::rack::{load_order, pack_order, swap_slots, ModuleId, DEFAULT_ORDER, NUM_MODULES};
 use crate::scope::{ScopePacket, ScopeScreen, TransportShared};
@@ -53,7 +55,6 @@ const CURVE_TABS: [(usize, &str); 9] = [
 
 pub struct EditorState {
     pub params: Arc<WsParams>,
-    pub lut_in: Arc<Mutex<triple_buffer::Input<LfoTables>>>,
     pub scope_rx: Arc<Mutex<Option<Consumer<ScopePacket>>>>,
     pub transport: Arc<TransportShared>,
     pub screen: ScopeScreen,
@@ -73,6 +74,8 @@ pub struct EditorState {
     pub edit_box: Option<(Rect, egui::Id)>,
     /// Сообщение в нижней строке и время, до которого его показывать.
     pub notice: Option<(String, f64)>,
+    /// Применить сохранённый масштаб в первом кадре после открытия окна.
+    pub resize_pending: bool,
 }
 
 /// Редактируемый слот: страница, кривая (для страницы модуля), позиция.
@@ -100,36 +103,51 @@ struct Keys {
 /// Шаги масштаба окна, % (100% = LCD × 2).
 const ZOOMS: [u32; 4] = [75, 100, 125, 150];
 
+/// Логический размер окна (точки) для шага масштаба.
 pub fn zoom_size(pct: u32) -> (u32, u32) {
-    (LCD_W as u32 * pct / 50, LCD_H as u32 * pct / 50)
+    (
+        LCD_W as u32 * LCD_SCALE * pct / 100,
+        LCD_H as u32 * LCD_SCALE * pct / 100,
+    )
 }
 
-fn current_zoom(size: (u32, u32)) -> u32 {
-    let pct = size.0 as f32 * 50.0 / LCD_W as f32;
+/// Сохранённый в проекте масштаб, приведённый к ближайшему шагу.
+fn current_zoom(pct: u32) -> u32 {
     ZOOMS
         .iter()
         .copied()
-        .min_by(|a, b| (*a as f32 - pct).abs().total_cmp(&(*b as f32 - pct).abs()))
+        .min_by_key(|z| z.abs_diff(pct))
         .unwrap_or(100)
 }
 
-struct Gui {
+/// Попросить хост поменять размер окна под масштаб `pct`.
+fn request_window_size(ctx: &egui::Context, pct: u32) {
+    let (w, h) = zoom_size(pct);
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+        w as f32, h as f32,
+    )));
+}
+
+/// Редактор. Живёт всё время жизни плагина; окно (и его egui-контекст)
+/// создаётся при каждом открытии заново.
+pub struct Gui {
     lcd: Lcd,
     state: EditorState,
+    /// Контекст хоста — только пока окно открыто.
+    host: Option<GuiContext>,
 }
 
 pub fn create(
     params: Arc<WsParams>,
-    lut_in: Arc<Mutex<triple_buffer::Input<LfoTables>>>,
     scope_rx: Arc<Mutex<Option<Consumer<ScopePacket>>>>,
     transport: Arc<TransportShared>,
-) -> Option<Box<dyn Editor>> {
-    let egui_state = params.editor_state.clone();
+    window: Arc<EguiEditorState>,
+    repaint: RepaintNotifier,
+) -> Option<EguiEditor<Gui>> {
     let gui = Gui {
         lcd: Lcd::default(),
         state: EditorState {
             params,
-            lut_in,
             scope_rx,
             transport,
             screen: ScopeScreen::default(),
@@ -143,9 +161,52 @@ pub fn create(
             editing: None,
             edit_box: None,
             notice: None,
+            resize_pending: false,
         },
+        host: None,
     };
-    create_egui_editor(egui_state, gui, on_open, frame)
+    create_egui_editor(
+        window,
+        repaint,
+        EguiNiceSettings::new().with_tile("WaveSculpt"),
+        gui,
+    )
+}
+
+/// Начальный размер окна (100 %); сохранённый масштаб применяется в первом
+/// кадре после открытия.
+pub fn window_state() -> Arc<EguiEditorState> {
+    let (w, h) = zoom_size(100);
+    EguiEditorState::from_size(
+        nice_plug::editor::dpi::LogicalSize::new(w as f32, h as f32),
+        1.0,
+    )
+}
+
+impl NiceEguiApp for Gui {
+    fn build(
+        &mut self,
+        egui_ctx: egui::Context,
+        host: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        on_open(&egui_ctx, self);
+        self.host = Some(host);
+        Ok(())
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut nice_plug_egui::Frame) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let setter = host.param_setter();
+        frame(ui, &setter, self);
+    }
+
+    fn editor_closed(&mut self) {
+        self.host = None;
+        self.lcd.forget_texture();
+    }
 }
 
 /// Вызывается при каждом открытии окна. Состояние редактора (`Gui`) живёт
@@ -160,11 +221,30 @@ fn on_open(ctx: &egui::Context, gui: &mut Gui) {
     state.edit_box = None;
     state.zoom_menu = false;
     state.notice = None;
+    state.resize_pending = true;
 }
 
 /// Один кадр редактора (вынесен, чтобы его же рендерил тест-превью).
-fn frame(ctx: &egui::Context, setter: &ParamSetter, gui: &mut Gui) {
-    let Gui { lcd, state } = gui;
+fn frame(root: &mut Ui, setter: &ParamSetter, gui: &mut Gui) {
+    let ctx = root.ctx().clone();
+    let Gui { lcd, state, .. } = gui;
+    // Масштаб из проекта: окно открывается в 100 % и сразу подгоняется.
+    if std::mem::take(&mut state.resize_pending) {
+        let pct = current_zoom(state.params.editor_zoom.load(Ordering::Relaxed));
+        if pct != 100 {
+            request_window_size(&ctx, pct);
+        }
+    }
+    // Фокус клавиатуры нужен только при вводе значения. Иначе пусть клавиши
+    // (пробел, стрелки) уходят хосту: egui-baseview отдаёт хосту всё, что
+    // egui не забирает.
+    if state.editing.is_none() {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
     // Неблокирующее чтение пакетов осциллографа.
     if let Ok(mut guard) = state.scope_rx.try_lock() {
         if let Some(rx) = guard.as_mut() {
@@ -180,7 +260,7 @@ fn frame(ctx: &egui::Context, setter: &ParamSetter, gui: &mut Gui) {
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(lcd::PAPER))
-        .show(ctx, |ui| {
+        .show(root, |ui| {
             let view = View::new(ui.max_rect());
             lcd.clear();
             let mut p = Panel {
@@ -194,7 +274,7 @@ fn frame(ctx: &egui::Context, setter: &ParamSetter, gui: &mut Gui) {
             };
             p.draw(state);
             let painter = p.ui.painter().clone();
-            p.lcd.present(ctx, &painter, view.rect);
+            p.lcd.present(&ctx, &painter, view.rect);
         });
 
     ctx.request_repaint();
@@ -256,8 +336,7 @@ impl Panel<'_, '_> {
     // ── Масштаб ───────────────────────────────────────────────────────────
 
     fn zoom(&mut self, state: &mut EditorState) {
-        let egui_state = state.params.editor_state.clone();
-        let pct = current_zoom(egui_state.size());
+        let pct = current_zoom(state.params.editor_zoom.load(Ordering::Relaxed));
         self.lcd
             .text(470, 356, concat!("V", env!("CARGO_PKG_VERSION")), 1, DIM);
         let r = self.click("zoom", 522, 353, 48, 16);
@@ -282,7 +361,8 @@ impl Panel<'_, '_> {
             let opt = self.click(&format!("zoom{}", z), 522, y, 48, 15);
             over_menu |= opt.hovered();
             if opt.clicked() {
-                egui_state.set_requested_size(zoom_size(*z));
+                state.params.editor_zoom.store(*z, Ordering::Relaxed);
+                request_window_size(self.ui.ctx(), *z);
                 state.zoom_menu = false;
             }
             self.lcd
@@ -477,7 +557,7 @@ impl Panel<'_, '_> {
     fn area(&mut self, key: &str, x: i32, y: i32, w: i32, h: i32, sense: Sense) -> Response {
         let rect = self.view.to_screen(x, y, w, h);
         self.ui
-            .interact(rect, egui::Id::new(("wavesculpt", key)), sense)
+            .interact(rect, egui::Id::unique(("wavesculpt", key)), sense)
             .on_hover_cursor(CursorIcon::PointingHand)
     }
 
@@ -863,7 +943,17 @@ impl Panel<'_, '_> {
             self.setter.end_set_parameter(p);
         }
         if resp.hovered() && !resp.dragged() {
-            let scroll = self.ui.input(|i| i.raw_scroll_delta.y);
+            // Колесо: по шагу на событие, без инерционного сглаживания egui.
+            let scroll: f32 = self.ui.input(|i| {
+                i.raw
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum()
+            });
             if scroll != 0.0 {
                 let v = (p.unmodulated_normalized_value() + 0.01 * scroll.signum()).clamp(0.0, 1.0);
                 self.setter.begin_set_parameter(p);
@@ -1052,7 +1142,7 @@ fn parse_value<P: Param>(p: &P, text: &str) -> Option<f32> {
         return None;
     }
     let lower = t.to_ascii_lowercase();
-    // «2.5k» → «2.5khz»: парсер nih-plug умножает только при суффиксе kHz.
+    // «2.5k» → «2.5khz»: парсер nice-plug умножает только при суффиксе kHz.
     let khz = if lower.ends_with('k') {
         format!("{}hz", lower)
     } else {
@@ -1159,6 +1249,8 @@ fn curve_active(p: &WsParams, curve: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nice_plug::context::gui::GuiContextInner;
+    use nice_plug::prelude::{ParamPtr, PluginApi, PluginState};
 
     #[test]
     fn fit_shortens_values() {
@@ -1202,11 +1294,14 @@ mod tests {
             zoom_size(100),
             (LCD_W as u32 * LCD_SCALE, LCD_H as u32 * LCD_SCALE)
         );
+        assert_eq!(zoom_size(150), (1740, 1116));
         for z in ZOOMS {
-            assert_eq!(current_zoom(zoom_size(z)), z);
+            assert_eq!(current_zoom(z), z);
         }
-        // Старый размер 900×560 (до v2) — ближайший шаг 75%.
-        assert_eq!(current_zoom((900, 560)), 75);
+        // Мусор в проекте → ближайший шаг.
+        assert_eq!(current_zoom(0), 75);
+        assert_eq!(current_zoom(140), 150);
+        assert_eq!(current_zoom(u32::MAX), 150);
     }
 
     /// Хост для тестов: записывает присланные редактором значения.
@@ -1215,34 +1310,29 @@ mod tests {
         sets: Mutex<Vec<(String, f32)>>,
     }
 
-    impl nih_plug::prelude::GuiContext for RecordingHost {
-        fn plugin_api(&self) -> nih_plug::prelude::PluginApi {
-            nih_plug::prelude::PluginApi::Clap
+    impl GuiContextInner for RecordingHost {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
         }
-        fn request_resize(&self) -> bool {
-            true
-        }
-        unsafe fn raw_begin_set_parameter(&self, _: nih_plug::prelude::ParamPtr) {}
-        unsafe fn raw_set_parameter_normalized(&self, p: nih_plug::prelude::ParamPtr, v: f32) {
+        unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
+        unsafe fn raw_set_parameter_normalized(&self, p: ParamPtr, v: f32) {
             if let Ok(mut sets) = self.sets.lock() {
                 sets.push((unsafe { p.name() }.to_string(), v));
             }
         }
-        unsafe fn raw_end_set_parameter(&self, _: nih_plug::prelude::ParamPtr) {}
-        fn get_state(&self) -> nih_plug::prelude::PluginState {
+        unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
+        fn get_state(&self) -> PluginState {
             unimplemented!("не нужно в тестах редактора")
         }
-        fn set_state(&self, _: nih_plug::prelude::PluginState) {}
+        fn set_state(&self, _: PluginState) {}
+        fn request_restart(&self) {}
     }
 
     fn test_gui(params: Arc<WsParams>) -> Gui {
-        let tables = LfoTables::from_bank(&crate::curve::CurveBank::default());
-        let (lut_in, _) = triple_buffer::TripleBuffer::new(&tables).split();
         Gui {
             lcd: Lcd::default(),
             state: EditorState {
                 params: params.clone(),
-                lut_in: Arc::new(Mutex::new(lut_in)),
                 scope_rx: Arc::new(Mutex::new(None)),
                 transport: Arc::new(TransportShared::default()),
                 screen: ScopeScreen::default(),
@@ -1256,14 +1346,19 @@ mod tests {
                 editing: None,
                 edit_box: None,
                 notice: None,
+                resize_pending: false,
             },
+            host: None,
         }
     }
 
     /// Прогон кадров редактора с синтетическим вводом (окно 100%).
+    #[derive(Default)]
     struct Driver {
         ctx: egui::Context,
         time: f64,
+        /// Команды окну (размер и т.п.) из всех кадров.
+        commands: Vec<egui::ViewportCommand>,
     }
 
     impl Driver {
@@ -1280,7 +1375,12 @@ mod tests {
                 ..Default::default()
             };
             let setter = ParamSetter::new(host);
-            let _ = self.ctx.run(input, |ctx| frame(ctx, &setter, gui));
+            let mut out = self.ctx.run_ui(input, |ui| frame(ui, &setter, gui));
+            // Рендерера нет: текстуры никто не загрузит (epaint проверяет это в Drop).
+            out.textures_delta.clear();
+            for (_, v) in out.viewport_output {
+                self.commands.extend(v.commands);
+            }
         }
 
         /// Щелчок в LCD-координатах (press и release в разных кадрах).
@@ -1338,10 +1438,7 @@ mod tests {
         let params = Arc::new(WsParams::default());
         let mut gui = test_gui(params.clone());
         let host = RecordingHost::default();
-        let mut d = Driver {
-            ctx: egui::Context::default(),
-            time: 0.0,
-        };
+        let mut d = Driver::default();
         d.frame(&mut gui, &host, vec![]);
 
         // Страница Filter: 7 слотов, MAX — пятый (индекс 4).
@@ -1367,10 +1464,7 @@ mod tests {
         let params = Arc::new(WsParams::default());
         let mut gui = test_gui(params);
         let host = RecordingHost::default();
-        let mut d = Driver {
-            ctx: egui::Context::default(),
-            time: 0.0,
-        };
+        let mut d = Driver::default();
         d.frame(&mut gui, &host, vec![]);
 
         let (x, y) = value_box(7, 3);
@@ -1418,10 +1512,7 @@ mod tests {
         let params = Arc::new(WsParams::default());
         let mut gui = test_gui(params);
         let host = RecordingHost::default();
-        let mut d = Driver {
-            ctx: egui::Context::default(),
-            time: 0.0,
-        };
+        let mut d = Driver::default();
         d.frame(&mut gui, &host, vec![]);
         // Значение MIN (слот 3), Shift+Tab — переключатель SLOPE (слот 2).
         let (x, y) = value_box(7, 3);
@@ -1445,10 +1536,7 @@ mod tests {
         let params = Arc::new(WsParams::default());
         let mut gui = test_gui(params);
         let host = RecordingHost::default();
-        let mut d = Driver {
-            ctx: egui::Context::default(),
-            time: 0.0,
-        };
+        let mut d = Driver::default();
         d.frame(&mut gui, &host, vec![]);
         d.click(&mut gui, &host, 546.0, 361.0);
         assert!(gui.state.zoom_menu);
@@ -1456,6 +1544,13 @@ mod tests {
         let top = 353 - ZOOMS.len() as i32 * 16 - 2;
         d.click(&mut gui, &host, 546.0, (top + 7) as f32);
         assert!(!gui.state.zoom_menu);
+        assert_eq!(gui.state.params.editor_zoom.load(Ordering::Relaxed), 150);
+        let (w, h) = zoom_size(150);
+        assert!(d
+            .commands
+            .contains(&egui::ViewportCommand::InnerSize(egui::vec2(
+                w as f32, h as f32
+            ))));
         d.click(&mut gui, &host, 546.0, 361.0);
         assert!(gui.state.zoom_menu);
         d.click(&mut gui, &host, 300.0, 140.0);
@@ -1473,32 +1568,50 @@ mod tests {
             id.is_some_and(|id| ctx.tex_manager().read().meta(id).is_some())
         };
 
-        let mut first = Driver {
-            ctx: egui::Context::default(),
-            time: 0.0,
-        };
+        let mut first = Driver::default();
         on_open(&first.ctx, &mut gui);
         first.frame(&mut gui, &host, vec![]);
         assert!(known(&first.ctx, gui.lcd.texture_id()));
 
         // Повторное открытие без сброса воспроизводит баг: текстура чужая.
-        let mut stale = Driver {
-            ctx: egui::Context::default(),
-            time: 0.0,
-        };
+        let mut stale = Driver::default();
         stale.frame(&mut gui, &host, vec![]);
         assert!(!known(&stale.ctx, gui.lcd.texture_id()));
 
-        // Как делает nih_plug_egui: новый контекст + build-колбэк.
+        // Как делает nice_plug_egui: новый контекст + build-колбэк.
         gui.state.zoom_menu = true;
-        let mut second = Driver {
-            ctx: egui::Context::default(),
-            time: 0.0,
-        };
+        let mut second = Driver::default();
         on_open(&second.ctx, &mut gui);
         second.frame(&mut gui, &host, vec![]);
         assert!(known(&second.ctx, gui.lcd.texture_id()));
         assert!(!gui.state.zoom_menu);
+    }
+
+    /// Масштаб сохраняется в проекте; окно открывается в 100 % и в первом
+    /// кадре просит хост о сохранённом размере.
+    #[test]
+    fn saved_zoom_is_applied_on_open() {
+        let params = Arc::new(WsParams::default());
+        params.editor_zoom.store(125, Ordering::Relaxed);
+        let mut gui = test_gui(params.clone());
+        let host = RecordingHost::default();
+        let mut d = Driver::default();
+        on_open(&d.ctx, &mut gui);
+        d.frame(&mut gui, &host, vec![]);
+        d.frame(&mut gui, &host, vec![]);
+        let (w, h) = zoom_size(125);
+        let resize = egui::ViewportCommand::InnerSize(egui::vec2(w as f32, h as f32));
+        assert_eq!(d.commands.iter().filter(|c| **c == resize).count(), 1);
+
+        // 100 % — окно уже нужного размера, хост не трогаем.
+        params.editor_zoom.store(100, Ordering::Relaxed);
+        let mut d = Driver::default();
+        on_open(&d.ctx, &mut gui);
+        d.frame(&mut gui, &host, vec![]);
+        assert!(!d
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))));
     }
 
     #[test]
@@ -1526,54 +1639,13 @@ mod tests {
     #[test]
     #[ignore]
     fn render_preview() {
-        use crate::curve::CurveBank;
-        use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
-
-        struct NoHost;
-        impl GuiContext for NoHost {
-            fn plugin_api(&self) -> PluginApi {
-                PluginApi::Clap
-            }
-            fn request_resize(&self) -> bool {
-                false
-            }
-            unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {}
-            unsafe fn raw_set_parameter_normalized(&self, _: ParamPtr, _: f32) {}
-            unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {}
-            fn get_state(&self) -> PluginState {
-                unimplemented!("не нужно для превью")
-            }
-            fn set_state(&self, _: PluginState) {}
-        }
-
         let params = Arc::new(WsParams::default());
-        let tables = LfoTables::from_bank(&CurveBank::default());
-        let (lut_in, _lut_out) = triple_buffer::TripleBuffer::new(&tables).split();
-        let transport = Arc::new(TransportShared::default());
+        let mut gui = test_gui(params.clone());
+        let transport = gui.state.transport.clone();
         transport.tempo.store(128.0);
         transport.phase.store(0.62);
         transport.envelope.store(0.58);
         transport.playing.store(true, Ordering::Relaxed);
-        let mut gui = Gui {
-            lcd: Lcd::default(),
-            state: EditorState {
-                params: params.clone(),
-                lut_in: Arc::new(Mutex::new(lut_in)),
-                scope_rx: Arc::new(Mutex::new(None)),
-                transport,
-                screen: ScopeScreen::default(),
-                selected_band: 0,
-                drag: None,
-                last_rate: Some(params.rate.value()),
-                last_triggers: 0,
-                flash_until: 0.0,
-                page: 0,
-                zoom_menu: false,
-                editing: None,
-                edit_box: None,
-                notice: None,
-            },
-        };
         // Синтетический сигнал: синус под огибающей кривой Low до текущей фазы.
         let bins = crate::scope::SCOPE_BINS;
         let curve = params.curves.read().ok().and_then(|b| b.curve(0).cloned());
@@ -1599,7 +1671,7 @@ mod tests {
             });
         }
 
-        let host = NoHost;
+        let host = RecordingHost::default();
         let setter = ParamSetter::new(&host);
         let ctx = egui::Context::default();
         let size = egui::vec2(
@@ -1630,7 +1702,8 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| frame(ctx, &setter, &mut gui));
+            let mut out = ctx.run_ui(input, |ui| frame(ui, &setter, &mut gui));
+            out.textures_delta.clear();
             let img = gui.lcd.image();
             let (w, h) = (img.size[0], img.size[1]);
             let mut out = format!("P6\n{} {}\n255\n", w * 2, h * 2).into_bytes();

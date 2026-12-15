@@ -22,7 +22,7 @@
 //! В режиме Full band кроссовера нет: используется `full`
 //! (`1 + amt·(w_lfo − 1)`), Low Mono недоступен.
 
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+use nice_plug::prelude::{Smoother, SmoothingStyle};
 use wide::f32x4;
 
 use super::ctrl::{fill_block, CtrlEnvelope};

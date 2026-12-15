@@ -23,7 +23,7 @@
 //!   на каждом сэмпле — в отличие от биквадов прямой формы, она не даёт
 //!   выбросов энергии при быстрых свипах.
 
-use nih_plug::prelude::{Smoother, SmoothingStyle};
+use nice_plug::prelude::{Smoother, SmoothingStyle};
 use std::f32::consts::{PI, SQRT_2};
 use wide::f32x4;
 
@@ -158,7 +158,7 @@ pub struct FilterShaper {
 }
 
 impl FilterShaper {
-    /// Из `initialize()`.
+    /// Из `activate()`.
     pub fn new(sample_rate: f32) -> Self {
         let s = Self {
             stages: [ModSvf::new(); 2],

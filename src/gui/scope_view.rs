@@ -5,7 +5,7 @@
 //! * Кривая LFO: значение `0..1` → `r.bottom()..r.top()`.
 //! * Волна: амплитуда `−1..1` → симметрично вокруг центральной линии.
 
-use nih_plug_egui::egui::{pos2, Pos2, Rect, Response};
+use egui::{pos2, Pos2, Rect, Response};
 
 use super::lcd::{Lcd, DIM, FAINT, FULL};
 use super::EditorState;
@@ -114,10 +114,7 @@ pub fn draw(
             });
         }
         if changed {
-            if let Ok(mut input) = state.lut_in.lock() {
-                input.input_buffer_mut().bake_from(&bank);
-                input.publish();
-            }
+            state.params.curves.publish(&bank);
         }
     }
 

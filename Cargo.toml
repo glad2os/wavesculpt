@@ -2,6 +2,7 @@
 name = "wavesculpt"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Multiband LFO volume shaper with a tempo-synced sample-accurate scope"
 license = "GPL-3.0-or-later"
 authors = ["glad2os"]
@@ -10,25 +11,26 @@ readme = "README.md"
 
 [workspace]
 members = ["xtask"]
-exclude = ["vendor/nih_plug_egui"]
 
 [lib]
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-# Плагин-фреймворк (VST3 + CLAP). assert_process_allocs: в debug-сборке любой
-# malloc внутри process() приводит к abort — механическая проверка Zero-Allocation.
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
-nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+# Плагин-фреймворк (VST3 + CLAP): nice-plug, поддерживаемый форк nih-plug
+# (codeberg.org/RustAudio/nice-plug). assert_process_allocs: в debug-сборке
+# любой malloc внутри process() приводит к abort — механическая проверка
+# Zero-Allocation.
+nice-plug = { version = "0.4.2", features = ["assert_process_allocs"] }
+nice-plug-egui = "0.6.0"
+# Та же версия, что у nice-plug-egui (он egui не реэкспортирует).
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
 rtrb = "0.3"
 triple_buffer = "8"
 wide = "0.7"
 serde = { version = "1", features = ["derive"] }
 
-# Копия nih_plug_egui (rev de42101) с одним изменением: `EguiState::set_requested_size`
-# открыт, чтобы кнопка масштаба могла менять размер окна. См. vendor/nih_plug_egui/README.md.
-[patch."https://github.com/robbert-vdh/nih-plug.git"]
-nih_plug_egui = { path = "vendor/nih_plug_egui" }
+[dev-dependencies]
+serde_json = "1"
 
 [profile.release]
 lto = "thin"
