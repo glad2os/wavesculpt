@@ -135,6 +135,8 @@ pub struct Gui {
     state: EditorState,
     /// Контекст хоста — только пока окно открыто.
     host: Option<GuiContext>,
+    /// Будильник окна: egui-baseview опрашивает его по таймеру (64 Гц).
+    repaint: RepaintNotifier,
 }
 
 pub fn create(
@@ -164,6 +166,7 @@ pub fn create(
             resize_pending: false,
         },
         host: None,
+        repaint: repaint.clone(),
     };
     create_egui_editor(
         window,
@@ -201,6 +204,11 @@ impl NiceEguiApp for Gui {
         };
         let setter = host.param_setter();
         frame(ui, &setter, self);
+        // Осциллограф живой: следующий кадр нужен всегда. `ctx.request_repaint()`
+        // в egui-baseview 0.9 на macOS цикл не продолжает (окно рисовало кадр
+        // только по движению мыши или смене параметров), а RepaintNotifier
+        // опрашивается таймером окна и стабильно даёт ~64 кадра в секунду.
+        self.repaint.request_repaint();
     }
 
     fn editor_closed(&mut self) {
@@ -276,8 +284,6 @@ fn frame(root: &mut Ui, setter: &ParamSetter, gui: &mut Gui) {
             let painter = p.ui.painter().clone();
             p.lcd.present(&ctx, &painter, view.rect);
         });
-
-    ctx.request_repaint();
 }
 
 /// Контекст отрисовки одного кадра.
@@ -1349,6 +1355,7 @@ mod tests {
                 resize_pending: false,
             },
             host: None,
+            repaint: RepaintNotifier::new(),
         }
     }
 
