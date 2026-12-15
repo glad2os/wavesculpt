@@ -45,19 +45,7 @@ jobs:
           test "$(uname -m)" = arm64
           rustup toolchain install stable --profile minimal
           rustup override set stable
-      - name: Build the bundles
-        run: cargo xtask bundle wavesculpt --release
-      - name: Check signatures and packaging
-        run: |
-          codesign --verify --strict --deep target/bundled/wavesculpt.vst3
-          codesign --verify --strict --deep target/bundled/wavesculpt.clap
-          mkdir -p dist
-          ditto -c -k --keepParent target/bundled/wavesculpt.vst3 dist/WaveSculpt-VST3-arm64.zip
-          ditto -c -k --keepParent target/bundled/wavesculpt.clap dist/WaveSculpt-CLAP-arm64.zip
-          unzip -t dist/WaveSculpt-VST3-arm64.zip
-          unzip -t dist/WaveSculpt-CLAP-arm64.zip
-      - name: Validate with pluginval and clap-validator
-        # bash -eo pipefail: без pipefail код pluginval терялся бы за `| tee`.
+      - name: Download pluginval and clap-validator
         shell: bash
         env:
           PLUGINVAL_URL: https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
@@ -73,7 +61,32 @@ jobs:
           unzip -q target/tools/pluginval.zip -d target/tools/pluginval
           unzip -q target/tools/clapval.zip -d target/tools/clapval
           tar -xzf target/tools/clapval/*.tar.gz -C target/tools/clapval
-
+      - name: Check that process() does not allocate (debug bundles)
+        # assert_process_allocs работает только в debug-сборке: любая
+        # аллокация в process() даёт abort, и валидатор падает на тестах
+        # обработки звука. Release-бандлы ниже собираются поверх этих.
+        shell: bash
+        run: |
+          cargo xtask bundle wavesculpt
+          target/tools/clapval/clap-validator validate target/bundled/wavesculpt.clap
+          target/tools/pluginval/pluginval.app/Contents/MacOS/pluginval \
+            --strictness-level 10 --timeout-ms 600000 \
+            --validate target/bundled/wavesculpt.vst3
+      - name: Build the release bundles
+        run: cargo xtask bundle wavesculpt --release
+      - name: Check signatures and packaging
+        run: |
+          codesign --verify --strict --deep target/bundled/wavesculpt.vst3
+          codesign --verify --strict --deep target/bundled/wavesculpt.clap
+          mkdir -p dist
+          ditto -c -k --keepParent target/bundled/wavesculpt.vst3 dist/WaveSculpt-VST3-arm64.zip
+          ditto -c -k --keepParent target/bundled/wavesculpt.clap dist/WaveSculpt-CLAP-arm64.zip
+          unzip -t dist/WaveSculpt-VST3-arm64.zip
+          unzip -t dist/WaveSculpt-CLAP-arm64.zip
+      - name: Validate the release bundles
+        # bash -eo pipefail: без pipefail код pluginval терялся бы за `| tee`.
+        shell: bash
+        run: |
           # VST3: максимальная строгость, включая открытие редактора.
           target/tools/pluginval/pluginval.app/Contents/MacOS/pluginval \
             --strictness-level 10 --timeout-ms 600000 \

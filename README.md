@@ -255,7 +255,7 @@ The tests cover:
 - MIDI and transient retrigger;
 - the editor layout.
 
-Debug builds abort if `process()` allocates (`assert_process_allocs`).
+Debug builds abort if `process()` allocates (`assert_process_allocs`). CI builds debug bundles and runs both validators on them, so an allocation on the audio thread fails the build.
 
 CI also runs [pluginval](https://github.com/Tracktion/pluginval) at strictness 10 on the VST3 and [clap-validator](https://github.com/free-audio/clap-validator) on the CLAP bundle, with no tests excluded.
 

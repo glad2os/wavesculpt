@@ -11,7 +11,7 @@ cargo xtask bundle wavesculpt --release   # → target/bundled/wavesculpt.{vst3,
 cargo test -p wavesculpt --lib            # тесты кроссовера (сумма полос = all-pass) и решателя Безье
 ```
 
-В debug-сборке включён `assert_process_allocs`: любая аллокация в `process()` вызывает abort.
+В debug-сборке включён `assert_process_allocs`: любая аллокация в `process()` вызывает abort. CI собирает debug-бандлы и прогоняет по ним clap-validator и pluginval (strictness 10), поэтому аллокация на аудио-потоке роняет сборку.
 
 ## Структура
 
