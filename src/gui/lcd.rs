@@ -235,8 +235,21 @@ impl Lcd {
     }
 }
 
+impl Lcd {
+    /// Забыть текстуру: она принадлежит egui-контексту окна, а при повторном
+    /// открытии редактора nih_plug_egui создаёт новый контекст. Без этого
+    /// кадры уходят в текстуру закрытого окна, и новое окно остаётся пустым.
+    pub fn forget_texture(&mut self) {
+        self.texture = None;
+    }
+}
+
 #[cfg(test)]
 impl Lcd {
+    pub fn texture_id(&self) -> Option<egui::TextureId> {
+        self.texture.as_ref().map(|t| t.id())
+    }
+
     /// Последний собранный кадр (после свечения), RGB.
     pub fn image(&self) -> &ColorImage {
         &self.image

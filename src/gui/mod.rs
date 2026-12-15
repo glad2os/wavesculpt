@@ -145,14 +145,21 @@ pub fn create(
             notice: None,
         },
     };
-    create_egui_editor(
-        egui_state,
-        gui,
-        |ctx, _| {
-            ctx.set_visuals(egui::Visuals::dark());
-        },
-        frame,
-    )
+    create_egui_editor(egui_state, gui, on_open, frame)
+}
+
+/// Вызывается при каждом открытии окна. Состояние редактора (`Gui`) живёт
+/// между открытиями, а egui-контекст каждый раз новый: всё, что привязано к
+/// старому окну, сбрасывается.
+fn on_open(ctx: &egui::Context, gui: &mut Gui) {
+    ctx.set_visuals(egui::Visuals::dark());
+    gui.lcd.forget_texture();
+    let state = &mut gui.state;
+    state.drag = None;
+    state.editing = None;
+    state.edit_box = None;
+    state.zoom_menu = false;
+    state.notice = None;
 }
 
 /// Один кадр редактора (вынесен, чтобы его же рендерил тест-превью).
@@ -1452,6 +1459,45 @@ mod tests {
         d.click(&mut gui, &host, 546.0, 361.0);
         assert!(gui.state.zoom_menu);
         d.click(&mut gui, &host, 300.0, 140.0);
+        assert!(!gui.state.zoom_menu);
+    }
+
+    /// Регрессия: закрыть окно в Live и открыть снова — редактор был пустым,
+    /// т.к. текстура LCD оставалась в egui-контексте закрытого окна.
+    #[test]
+    fn reopened_window_gets_its_own_texture() {
+        let params = Arc::new(WsParams::default());
+        let mut gui = test_gui(params);
+        let host = RecordingHost::default();
+        let known = |ctx: &egui::Context, id: Option<egui::TextureId>| {
+            id.is_some_and(|id| ctx.tex_manager().read().meta(id).is_some())
+        };
+
+        let mut first = Driver {
+            ctx: egui::Context::default(),
+            time: 0.0,
+        };
+        on_open(&first.ctx, &mut gui);
+        first.frame(&mut gui, &host, vec![]);
+        assert!(known(&first.ctx, gui.lcd.texture_id()));
+
+        // Повторное открытие без сброса воспроизводит баг: текстура чужая.
+        let mut stale = Driver {
+            ctx: egui::Context::default(),
+            time: 0.0,
+        };
+        stale.frame(&mut gui, &host, vec![]);
+        assert!(!known(&stale.ctx, gui.lcd.texture_id()));
+
+        // Как делает nih_plug_egui: новый контекст + build-колбэк.
+        gui.state.zoom_menu = true;
+        let mut second = Driver {
+            ctx: egui::Context::default(),
+            time: 0.0,
+        };
+        on_open(&second.ctx, &mut gui);
+        second.frame(&mut gui, &host, vec![]);
+        assert!(known(&second.ctx, gui.lcd.texture_id()));
         assert!(!gui.state.zoom_menu);
     }
 

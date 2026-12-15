@@ -68,6 +68,12 @@ The tests cover:
 
 Debug builds abort if `process()` allocates (`assert_process_allocs`).
 
+CI also runs [pluginval](https://github.com/Tracktion/pluginval) at strictness 10 on the VST3 and [clap-validator](https://github.com/free-audio/clap-validator) on the CLAP bundle. Four clap-validator state tests are excluded. They fail inside nih-plug itself, not in WaveSculpt:
+- loading random bytes as a state aborts on a huge allocation;
+- the host gets no parameter rescan request after a state load.
+
+See `.github/workflows/ci.yml` for details.
+
 ## Source and credits
 
 `vendor/nih_plug_egui` is a copy of nih-plug's egui adapter (ISC) with one public method added for the zoom button. See [its README](vendor/nih_plug_egui/README.md).

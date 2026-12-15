@@ -104,11 +104,11 @@ impl BandParams {
             depth: FloatParam::new("Depth", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(30.0))
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             mix: FloatParam::new("Band Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             bypass: BoolParam::new("Bypass", false),
         }
@@ -180,7 +180,7 @@ impl Default for FilterShaperParams {
                 },
             )
             .with_smoother(SmoothingStyle::Logarithmic(50.0))
-            .with_value_to_string(formatters::v2s_f32_hz_then_khz(0))
+            .with_value_to_string(v2s_hz_then_khz(0))
             .with_string_to_value(formatters::s2v_f32_hz_then_khz())
         };
         Self {
@@ -196,11 +196,11 @@ impl Default for FilterShaperParams {
             )
             .with_smoother(SmoothingStyle::Linear(30.0))
             .with_unit(" %")
-            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_value_to_string(v2s_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
             mix: FloatParam::new("Filter Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
         }
     }
@@ -290,7 +290,7 @@ impl Default for DriveShaperParams {
             drive_max: db("Drive Max", 18.0),
             mix: FloatParam::new("Drive Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
         }
     }
@@ -338,12 +338,12 @@ impl Default for CrushShaperParams {
                 },
             )
             .with_smoother(SmoothingStyle::Logarithmic(40.0))
-            .with_value_to_string(formatters::v2s_f32_hz_then_khz(1))
+            .with_value_to_string(v2s_hz_then_khz(1))
             .with_string_to_value(formatters::s2v_f32_hz_then_khz()),
             smooth_steps: BoolParam::new("Crush Linear", false),
             mix: FloatParam::new("Crush Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
         }
     }
@@ -437,7 +437,7 @@ impl Default for ModulationParams {
             FloatParam::new(name, 0.0, FloatRange::Linear { min, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(30.0))
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage())
         };
         Self {
@@ -513,7 +513,7 @@ impl Default for PanShaperParams {
             depth: FloatParam::new("Pan Depth", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(30.0))
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             haas_ms: FloatParam::new(
                 "Haas Delay",
@@ -583,7 +583,7 @@ impl Default for TimeShaperParams {
                 .with_value_to_string(formatters::v2s_f32_rounded(3)),
             mix: FloatParam::new("Time Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             xfade: FloatParam::new(
                 "Time X-Fade",
@@ -597,6 +597,36 @@ impl Default for TimeShaperParams {
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
         }
     }
+}
+
+/// Как `formatters::v2s_f32_percentage`, но без «-0»: у двуполярных
+/// параметров малое отрицательное значение иначе показывается как «-0 %»,
+/// а после разбора обратно — «0 %».
+fn v2s_percentage(digits: usize) -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(move |value| strip_negative_zero(format!("{:.digits$}", value * 100.0)))
+}
+
+/// «-0», «-0.0» → «0», «0.0».
+fn strip_negative_zero(s: String) -> String {
+    match s.strip_prefix('-') {
+        Some(rest) if rest.parse::<f32>().is_ok_and(|v| v == 0.0) => rest.to_string(),
+        _ => s,
+    }
+}
+
+/// Как `formatters::v2s_f32_hz_then_khz`, но единица выбирается по уже
+/// округлённому значению. Иначе 999.97 Гц при 0 знаках показывается как
+/// «1000 Hz», а после разбора обратно — «1.0 kHz» (clap-validator
+/// `param-conversions` требует стабильного кругового преобразования).
+fn v2s_hz_then_khz(digits: usize) -> Arc<dyn Fn(f32) -> String + Send + Sync> {
+    Arc::new(move |value| {
+        let hz = format!("{value:.digits$}");
+        if hz.parse::<f32>().is_ok_and(|v| v.abs() < 1000.0) {
+            format!("{hz} Hz")
+        } else {
+            format!("{:.prec$} kHz", value / 1000.0, prec = digits.max(1))
+        }
+    })
 }
 
 #[derive(Params)]
@@ -676,7 +706,7 @@ impl Default for WsParams {
                 },
             )
             .with_smoother(SmoothingStyle::Logarithmic(40.0))
-            .with_value_to_string(formatters::v2s_f32_hz_then_khz(0))
+            .with_value_to_string(v2s_hz_then_khz(0))
             .with_string_to_value(formatters::s2v_f32_hz_then_khz()),
             xover_high: FloatParam::new(
                 "High X-Over",
@@ -688,7 +718,7 @@ impl Default for WsParams {
                 },
             )
             .with_smoother(SmoothingStyle::Logarithmic(40.0))
-            .with_value_to_string(formatters::v2s_f32_hz_then_khz(1))
+            .with_value_to_string(v2s_hz_then_khz(1))
             .with_string_to_value(formatters::s2v_f32_hz_then_khz()),
             smooth: FloatParam::new(
                 "Smooth",
@@ -705,7 +735,7 @@ impl Default for WsParams {
             mix: FloatParam::new("Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_smoother(SmoothingStyle::Linear(20.0))
                 .with_unit(" %")
-                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_value_to_string(v2s_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             output_gain: FloatParam::new(
                 "Output",
@@ -1293,3 +1323,44 @@ impl Vst3Plugin for WaveSculpt {
 
 nih_export_clap!(WaveSculpt);
 nih_export_vst3!(WaveSculpt);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// То же, что `param-conversions` в clap-validator: для каждого
+    /// параметра значение → строка → значение → строка даёт ту же строку.
+    #[test]
+    fn param_string_conversions_roundtrip() {
+        let params = WsParams::default();
+        let mut checked = 0;
+        for (id, ptr, _) in params.param_map() {
+            let steps = unsafe { ptr.step_count() };
+            let points: Vec<f32> = match steps {
+                Some(n) => (0..=n).map(|k| k as f32 / n.max(1) as f32).collect(),
+                None => (0..=2000).map(|k| k as f32 / 2000.0).collect(),
+            };
+            for v in points {
+                let s1 = unsafe { ptr.normalized_value_to_string(v, true) };
+                let Some(v2) = (unsafe { ptr.string_to_normalized_value(&s1) }) else {
+                    panic!("{id}: строку '{s1}' (из {v}) не удалось разобрать");
+                };
+                let s2 = unsafe { ptr.normalized_value_to_string(v2, true) };
+                assert_eq!(s1, s2, "{id}: {v} -> '{s1}' -> {v2} -> '{s2}'");
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000);
+    }
+
+    #[test]
+    fn hz_formatter_picks_unit_after_rounding() {
+        let f = v2s_hz_then_khz(0);
+        assert_eq!(f(999.4), "999 Hz");
+        assert_eq!(f(999.97), "1.0 kHz");
+        assert_eq!(f(12_345.0), "12.3 kHz");
+        let f1 = v2s_hz_then_khz(1);
+        assert_eq!(f1(999.96), "1.0 kHz");
+        assert_eq!(f1(440.04), "440.0 Hz");
+    }
+}

@@ -56,6 +56,36 @@ jobs:
           ditto -c -k --keepParent target/bundled/wavesculpt.clap dist/WaveSculpt-CLAP-arm64.zip
           unzip -t dist/WaveSculpt-VST3-arm64.zip
           unzip -t dist/WaveSculpt-CLAP-arm64.zip
+      - name: Validate with pluginval and clap-validator
+        env:
+          PLUGINVAL_URL: https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
+          PLUGINVAL_SHA256: 3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
+          CLAPVAL_URL: https://github.com/free-audio/clap-validator/releases/download/0.4.1/clap-validator-0.4.1-127-g152b982-macos-15-aarch64.zip
+          CLAPVAL_SHA256: 719a0248ea431718bb7c92c8a0b9a78afa0bb23d692cf452e80973fe8b89282d
+        run: |
+          mkdir -p target/tools/pluginval target/tools/clapval
+          curl -fsSL "$PLUGINVAL_URL" -o target/tools/pluginval.zip
+          curl -fsSL "$CLAPVAL_URL" -o target/tools/clapval.zip
+          echo "$PLUGINVAL_SHA256  target/tools/pluginval.zip" | shasum -a 256 -c -
+          echo "$CLAPVAL_SHA256  target/tools/clapval.zip" | shasum -a 256 -c -
+          unzip -q target/tools/pluginval.zip -d target/tools/pluginval
+          unzip -q target/tools/clapval.zip -d target/tools/clapval
+          tar -xzf target/tools/clapval/*.tar.gz -C target/tools/clapval
+
+          # VST3: максимальная строгость, включая открытие редактора.
+          target/tools/pluginval/pluginval.app/Contents/MacOS/pluginval \
+            --strictness-level 10 --timeout-ms 600000 \
+            --validate target/bundled/wavesculpt.vst3 | tee target/pluginval.log
+          # Повторное открытие редактора не должно терять текстуру LCD.
+          ! grep -q 'Failed to find texture' target/pluginval.log
+
+          # CLAP. Исключены тесты, которые падают в коде nih-plug (de42101),
+          # а не в WaveSculpt: ext_state_load выделяет память по длине из
+          # потока без проверки (случайные байты → abort) и не просит хост
+          # пересканировать параметры после загрузки состояния.
+          target/tools/clapval/clap-validator validate \
+            -x 'state-invalid-random|state-reproducibility-.*' \
+            target/bundled/wavesculpt.clap
       - name: Render the editor preview
         run: |
           cargo test --locked --release -p wavesculpt --lib render_preview -- --ignored
