@@ -157,8 +157,10 @@ pub struct DriveShaper {
     up1: Upsampler2x,
     down1: Downsampler2x,
     up2: Upsampler2x,
-    down2a: Downsampler2x,
-    down2b: Downsampler2x,
+    /// Ступень 4x→2x. Один экземпляр на поток: оба кадра 2x-потока проходят
+    /// через него по очереди, иначе all-pass цепочки видят только каждый
+    /// второй кадр и фильтр перестаёт быть half-band.
+    down2: Downsampler2x,
     dc: DcBlocker,
     dc_r: f32,
     envelope: CtrlEnvelope,
@@ -186,8 +188,7 @@ impl DriveShaper {
             up1: Upsampler2x::new(stage1),
             down1: Downsampler2x::new(stage1),
             up2: Upsampler2x::new(stage2),
-            down2a: Downsampler2x::new(stage2),
-            down2b: Downsampler2x::new(stage2),
+            down2: Downsampler2x::new(stage2),
             dc: DcBlocker::default(),
             dc_r: 1.0 - 2.0 * std::f32::consts::PI * DC_CUTOFF_HZ / sr,
             envelope: CtrlEnvelope::default(),
@@ -207,8 +208,7 @@ impl DriveShaper {
         self.up1.reset();
         self.down1.reset();
         self.up2.reset();
-        self.down2a.reset();
-        self.down2b.reset();
+        self.down2.reset();
         self.dc = DcBlocker::default();
         self.envelope.unprime();
         self.active = false;
@@ -253,8 +253,7 @@ impl DriveShaper {
             self.up1.reset();
             self.down1.reset();
             self.up2.reset();
-            self.down2a.reset();
-            self.down2b.reset();
+            self.down2.reset();
             self.last_os = p.oversampling;
         }
 
@@ -294,6 +293,20 @@ impl DriveShaper {
         }
     }
 
+    /// 4fs → fs: два 2x-кадра (по два 4x-кадра в каждом, `[L0 R0 L1 R1]`,
+    /// раньше — первым) → один кадр на базовой частоте.
+    #[inline(always)]
+    fn decimate_4x(
+        down2: &mut Downsampler2x,
+        down1: &mut Downsampler2x,
+        a0: f32x4,
+        a1: f32x4,
+    ) -> [f32; 2] {
+        let y0 = down2.process(a0);
+        let y1 = down2.process(a1);
+        down1.process(f32x4::from([y0[0], y0[1], y1[0], y1[1]]))
+    }
+
     /// Внутренний цикл. `F` — константа компиляции, ветка по ней исчезает.
     #[inline(always)]
     fn run_os<S: Shape, const F: usize>(&mut self, l: &mut [f32], r: &mut [f32]) {
@@ -319,10 +332,7 @@ impl DriveShaper {
                 let a = self.up1.process(xl, xr).to_array();
                 let a0 = self.up2.process(a[0], a[1]);
                 let a1 = self.up2.process(a[2], a[3]);
-                let y0 = self.down2a.process(S::apply(a0));
-                let y1 = self.down2b.process(S::apply(a1));
-                self.down1
-                    .process(f32x4::from([y0[0], y0[1], y1[0], y1[1]]))
+                Self::decimate_4x(&mut self.down2, &mut self.down1, S::apply(a0), S::apply(a1))
             };
 
             let w = self.dc.tick(wet, dc_r);
@@ -429,5 +439,37 @@ mod tests {
         eprintln!("alias level: off {off:.1} dB, 2x {x2:.1} dB, 4x {x4:.1} dB");
         assert!(x2 < off - 6.0, "off {off:.1} dB, 2x {x2:.1} dB");
         assert!(x4 < off - 15.0, "off {off:.1} dB, 4x {x4:.1} dB");
+    }
+
+    /// Уровень (дБ) синуса частоты `f` (доля 4fs) после цепочки 4fs → fs.
+    fn decimate_4x_level_db(f: f64) -> f64 {
+        let mut d = DriveShaper::new(48_000.0);
+        let x = |n: usize| (2.0 * std::f64::consts::PI * f * n as f64).sin() as f32;
+        let (warm, len) = (2_000, 4_000);
+        let mut energy = 0.0f64;
+        for k in 0..warm + len {
+            let n = 4 * k;
+            let a0 = f32x4::from([x(n), x(n), x(n + 1), x(n + 1)]);
+            let a1 = f32x4::from([x(n + 2), x(n + 2), x(n + 3), x(n + 3)]);
+            let y = DriveShaper::decimate_4x(&mut d.down2, &mut d.down1, a0, a1);
+            if k >= warm {
+                energy += (y[0] as f64).powi(2) + (y[1] as f64).powi(2);
+            }
+        }
+        // Синус амплитуды 1: средняя мощность 0.5 на канал.
+        10.0 * (energy / (2.0 * len as f64) / 0.5).max(1e-30).log10()
+    }
+
+    #[test]
+    fn decimation_4x_passes_audio_and_rejects_the_upper_band() {
+        let pass = decimate_4x_level_db(0.05);
+        assert!(pass.abs() < 0.5, "passband {pass:.2} dB");
+        // Полоса задержания ступени 4x→2x: без правильного тактирования
+        // ступени здесь было −10…−33 дБ.
+        for f in [0.38, 0.40, 0.45, 0.48] {
+            let db = decimate_4x_level_db(f);
+            eprintln!("4x decimation: {f} of 4fs → {db:.1} dB");
+            assert!(db < -60.0, "{f} of 4fs: {db:.1} dB");
+        }
     }
 }
